@@ -82,6 +82,11 @@ async function race(run: number): Promise<Outcome> {
     `SELECT hold_id, booking_id FROM seats WHERE event_id = $1 AND seat_id = $2`,
     [eventId, seatId],
   );
+  // Release jobs for this hold: written in the same transaction as an expiry.
+  const releases = await db.query<{ count: number }>(
+    `SELECT count(*)::int AS count FROM seat_releases WHERE hold_id = $1`,
+    [holdId],
+  );
   const observed = {
     run,
     delayMs,
@@ -90,6 +95,7 @@ async function race(run: number): Promise<Outcome> {
     holdStatus: await holdStatus(holdId),
     bookings: bookings.rows,
     seat: seat.rows[0],
+    releases: releases.rows[0].count,
   };
 
   // Exactly one of the two results below. Anything else (both, neither, a 500) fails.
@@ -104,11 +110,12 @@ async function race(run: number): Promise<Outcome> {
       holdStatus: 'confirmed',
       bookings: [{ id: bookingId, seat_ids: [seatId] }],
       seat: { hold_id: null, booking_id: bookingId },
+      releases: 0,
     });
     return 'confirm won';
   }
 
-  // The seat is released and there is no booking.
+  // The seat is released (exactly once) and there is no booking.
   expect(observed).toEqual({
     run,
     delayMs,
@@ -117,6 +124,7 @@ async function race(run: number): Promise<Outcome> {
     holdStatus: 'expired',
     bookings: [],
     seat: { hold_id: null, booking_id: null },
+    releases: 1,
   });
   return 'expiry won';
 }

@@ -3,6 +3,7 @@ import { db } from './support/db';
 import { call } from './support/http';
 import { findInvariantViolations } from './support/invariants';
 import { createTestEvent } from './support/test-event';
+import { waitFor } from './support/wait-for';
 
 // One fresh event for this file. Each test uses its own seats and its own users,
 // so the tests don't affect each other and the file can run again and again.
@@ -81,8 +82,10 @@ describe('POST /events/:eventId/holds', () => {
         eventId,
         seatIds: ['A-1-2', 'A-1-1'],
         expiresAt: response.body.expiresAt,
+        fromWaitlist: false,
       },
       bookings: [],
+      waitlist: [],
       serverTime: expect.any(String),
     });
   });
@@ -257,7 +260,7 @@ describe('POST /holds/:holdId/confirm', () => {
 });
 
 describe('DELETE /holds/:holdId', () => {
-  it('204 and the seats are free at once; cancelling again → 409 HOLD_NOT_ACTIVE', async () => {
+  it('204 and the seats are released at once (back on sale once the waitlist had its turn); cancelling again → 409 HOLD_NOT_ACTIVE', async () => {
     const userId = user('canceller');
     const created = await hold(userId, ['C-3-1', 'C-3-2']);
     const holdId = created.body.holdId;
@@ -266,8 +269,22 @@ describe('DELETE /holds/:holdId', () => {
 
     expect(response.status).toBe(204);
     expect(response.text).toBe('');
-    expect(await seatStatus('C-3-1', userId)).toBe('free');
-    expect(await seatStatus('C-3-2', userId)).toBe('free');
+
+    // The release job was written in the same transaction as the cancel,
+    // so it is there as soon as the 204 arrives.
+    const releases = await db.query(
+      `SELECT section, reason FROM seat_releases WHERE hold_id = $1`,
+      [holdId],
+    );
+    expect(releases.rows).toEqual([{ section: 'C', reason: 'cancelled' }]);
+
+    // Nobody waits in section C, so the waitlist worker puts the seats back on sale.
+    await waitFor(
+      async () =>
+        (await seatStatus('C-3-1', userId)) === 'free' &&
+        (await seatStatus('C-3-2', userId)) === 'free',
+      { timeoutMs: 3000, message: 'the cancelled seats are free again' },
+    );
 
     const again = await call('DELETE', `/holds/${holdId}`, { userId });
     expect(again.status).toBe(409);

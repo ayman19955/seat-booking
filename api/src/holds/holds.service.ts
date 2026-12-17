@@ -60,9 +60,15 @@ export class HoldsService {
       }
 
       // R3: all or nothing. If any seat has an owner, hold nothing and list exactly those seats.
+      // A seat kept back for the waitlist (release_id) is not free either.
       const takenIds = new Set(
         seats
-          .filter((seat) => seat.hold_id !== null || seat.booking_id !== null)
+          .filter(
+            (seat) =>
+              seat.hold_id !== null ||
+              seat.booking_id !== null ||
+              seat.release_id !== null,
+          )
           .map((seat) => seat.seat_id),
       );
       if (takenIds.size > 0) {

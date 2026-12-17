@@ -85,9 +85,10 @@ services:
       timeout: 5s
       retries: 30
 
-  # Two worker processes (R10). Each expires due holds; SKIP LOCKED keeps them from taking
-  # the same one. restart: unless-stopped brings a crashed worker back.
-  # Redis isn't used by the workers yet (from Part 6); they wait for it like the APIs do.
+  # Two worker processes (R10). Each runs two loops: expiring due holds, and turning release
+  # jobs into waitlist offers (R7). SKIP LOCKED keeps them from taking the same hold or job.
+  # restart: unless-stopped brings a crashed worker back.
+  # Redis isn't used by the workers yet (from Part 7, for the crash test); they wait for it like the APIs do.
   worker-1:
     build:
       context: ./api

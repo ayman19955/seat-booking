@@ -39,6 +39,13 @@ const checks: { rule: string; sql: string }[] = [
           WHERE h.event_id = $1 AND h.status = 'active'
             AND s.hold_id IS DISTINCT FROM h.id`,
   },
+  {
+    rule: 'a waitlist entry got more than one offer',
+    sql: `SELECT from_waitlist_entry_id AS entry_id, count(*)::int AS offers
+          FROM holds
+          WHERE event_id = $1 AND from_waitlist_entry_id IS NOT NULL
+          GROUP BY from_waitlist_entry_id HAVING count(*) > 1`,
+  },
 ];
 
 // Runs every check for one event. Returns one readable line per broken row, or [] when all is well.

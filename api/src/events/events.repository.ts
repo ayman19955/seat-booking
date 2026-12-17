@@ -51,6 +51,7 @@ export class EventsRepository {
 
   // Every seat of the event with its status as `userId` sees it, ordered by section,
   // row and seat number. A seat held by this user is 'mine'; held by anyone else, 'held'.
+  // A seat kept back for the waitlist (release_id) is 'held' too: nobody can take it yet.
   async listSeatsWithStatus(
     db: Queryable,
     eventId: string,
@@ -59,9 +60,9 @@ export class EventsRepository {
     const result = await db.query<SeatRow>(
       `SELECT s.seat_id, s.section, s.row_no, s.seat_no,
          CASE
-           WHEN s.booking_id IS NOT NULL                 THEN 'booked'
-           WHEN s.hold_id IS NOT NULL AND h.user_id = $2 THEN 'mine'
-           WHEN s.hold_id IS NOT NULL                    THEN 'held'
+           WHEN s.booking_id IS NOT NULL                          THEN 'booked'
+           WHEN s.hold_id IS NOT NULL AND h.user_id = $2          THEN 'mine'
+           WHEN s.hold_id IS NOT NULL OR s.release_id IS NOT NULL THEN 'held'
            ELSE 'free'
          END AS status
        FROM seats s LEFT JOIN holds h ON h.id = s.hold_id

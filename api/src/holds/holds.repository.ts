@@ -2,10 +2,19 @@ import { Injectable } from '@nestjs/common';
 import type { Queryable } from '../database/queryable';
 
 // A seat as the hold flow sees it: the owner columns tell whether it is free.
+// release_id set = kept back for the waitlist (a release job will offer it or free it).
 export type LockedSeatRow = {
   seat_id: string;
   hold_id: string | null;
   booking_id: string | null;
+  release_id: string | null; // bigint: pg returns it as a string
+};
+
+// A hold's seat, with what releaseHoldSeats needs to make one release job per section.
+export type SeatOfHoldRow = {
+  event_id: string;
+  section: string;
+  seat_id: string;
 };
 
 export type HoldStatus = 'active' | 'confirmed' | 'expired' | 'cancelled';
@@ -15,7 +24,7 @@ export type HoldStateRow = {
   past_expiry: boolean; // expires_at <= the database clock right now
 };
 
-// SQL for holds, bookings and a hold's seats. One method per statement; `db` is the
+// SQL for holds, bookings, a hold's seats and release jobs. One method per statement; `db` is the
 // transaction's client (or the pool), given by the caller. No business decisions and
 // no errors here: database errors pass through to the service.
 @Injectable()
@@ -29,7 +38,7 @@ export class HoldsRepository {
     seatIds: string[],
   ): Promise<LockedSeatRow[]> {
     const result = await db.query<LockedSeatRow>(
-      `SELECT seat_id, hold_id, booking_id
+      `SELECT seat_id, hold_id, booking_id, release_id
        FROM seats WHERE event_id = $1 AND seat_id = ANY($2::text[])
        ORDER BY seat_id FOR UPDATE`,
       [eventId, seatIds],
@@ -39,20 +48,34 @@ export class HoldsRepository {
 
   // created_at and expires_at come from the column defaults: the same now(),
   // so they are exactly 10 minutes apart (R4). The API never sends a time.
-  // Throws a 23505 on holds_one_active_per_user if the user already has an active hold.
+  // fromWaitlistEntryId is set only by the waitlist worker: the hold is then an offer.
+  // Throws a 23505 on holds_one_active_per_user if the user already has an active hold,
+  // and on holds_one_offer_per_entry if the entry already got an offer.
   async insertHold(
     db: Queryable,
-    hold: { eventId: string; userId: string; seatIds: string[] },
+    hold: {
+      eventId: string;
+      userId: string;
+      seatIds: string[];
+      fromWaitlistEntryId?: string;
+    },
   ): Promise<{ id: string; expires_at: Date }> {
     const result = await db.query<{ id: string; expires_at: Date }>(
-      `INSERT INTO holds (event_id, user_id, seat_ids) VALUES ($1, $2, $3)
+      `INSERT INTO holds (event_id, user_id, seat_ids, from_waitlist_entry_id)
+       VALUES ($1, $2, $3, $4)
        RETURNING id, expires_at`,
-      [hold.eventId, hold.userId, hold.seatIds],
+      [
+        hold.eventId,
+        hold.userId,
+        hold.seatIds,
+        hold.fromWaitlistEntryId ?? null,
+      ],
     );
     return result.rows[0];
   }
 
-  // Gives the seats to the hold, but only seats that are still free.
+  // Gives the seats to the hold, but only seats that are still free
+  // (no hold, no booking, not kept back for the waitlist).
   // Returns how many rows changed; the service checks it equals the number of seats.
   async assignSeatsToHold(
     db: Queryable,
@@ -63,7 +86,7 @@ export class HoldsRepository {
     const result = await db.query(
       `UPDATE seats SET hold_id = $3
        WHERE event_id = $1 AND seat_id = ANY($2::text[])
-         AND hold_id IS NULL AND booking_id IS NULL`,
+         AND hold_id IS NULL AND booking_id IS NULL AND release_id IS NULL`,
       [eventId, seatIds, holdId],
     );
     return result.rowCount ?? 0;
@@ -140,9 +163,11 @@ export class HoldsRepository {
   async lockSeatsOfHold(
     db: Queryable,
     holdId: string,
-  ): Promise<{ seat_id: string }[]> {
-    const result = await db.query<{ seat_id: string }>(
-      `SELECT seat_id FROM seats WHERE hold_id = $1 ORDER BY seat_id FOR UPDATE`,
+  ): Promise<SeatOfHoldRow[]> {
+    const result = await db.query<SeatOfHoldRow>(
+      `SELECT event_id, section, seat_id
+       FROM seats WHERE hold_id = $1
+       ORDER BY seat_id FOR UPDATE`,
       [holdId],
     );
     return result.rows;
@@ -162,11 +187,41 @@ export class HoldsRepository {
     return result.rowCount ?? 0;
   }
 
-  // The seats go back on sale.
-  async freeSeatsOfHold(db: Queryable, holdId: string): Promise<void> {
-    await db.query(`UPDATE seats SET hold_id = NULL WHERE hold_id = $1`, [
-      holdId,
-    ]);
+  // A release job for the waitlist worker: "seats of this hold in this section were
+  // released". Throws a 23505 on seat_releases_once_per_hold_section if the same hold's
+  // section was already released (a backstop: a hold is released only once).
+  async insertSeatRelease(
+    db: Queryable,
+    release: {
+      eventId: string;
+      section: string;
+      holdId: string;
+      reason: 'expired' | 'cancelled';
+    },
+  ): Promise<{ id: string }> {
+    const result = await db.query<{ id: string }>(
+      `INSERT INTO seat_releases (event_id, section, hold_id, reason)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id`,
+      [release.eventId, release.section, release.holdId, release.reason],
+    );
+    return result.rows[0];
+  }
+
+  // Parks the hold's seats in one section for the release job: one UPDATE clears
+  // hold_id and sets release_id, so the seat always has exactly one owner. Nobody can
+  // hold a parked seat; the waitlist worker offers it or puts it back on sale.
+  async parkSeatsOfHold(
+    db: Queryable,
+    holdId: string,
+    section: string,
+    releaseId: string,
+  ): Promise<void> {
+    await db.query(
+      `UPDATE seats SET hold_id = NULL, release_id = $3
+       WHERE hold_id = $1 AND section = $2`,
+      [holdId, section, releaseId],
+    );
   }
 
   // Expiry worker: finds one active hold that has reached its expiry time (database

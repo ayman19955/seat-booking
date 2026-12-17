@@ -17,7 +17,11 @@ export class MeService {
       userId,
     );
     const bookings = await this.meRepository.listBookings(this.pool, userId);
+    const waitlist = await this.meRepository.listWaitlistEntries(
+      this.pool,
+      userId,
+    );
     const serverTime = await this.meRepository.serverTime(this.pool);
-    return { activeHold, bookings, serverTime };
+    return { activeHold, bookings, waitlist, serverTime };
   }
 }

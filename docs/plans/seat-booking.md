@@ -552,7 +552,7 @@ UPDATE holds SET status = 'expired', ended_at = now() WHERE id = $1 AND status =
 ```
 The expiry loop calls it until it returns false, then sleeps 500 ms. Expired seats are released within about one second of `expires_at`.
 
-### processOneRelease(pool, holdsRepository, waitlistRepository, redis, workerName): one release job, one transaction (Part 6)
+### processOneRelease(pool, holdsRepository, waitlistRepository): one release job, one transaction (Part 6; Part 7 adds `redis, workerName` for the crash point)
 
 ```sql
 -- waitlistRepository.claimPendingRelease(client)
@@ -922,7 +922,7 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 ---
 
 ### Part 6: Waitlist and offers
-**Status:** not started
+**Status:** done
 
 **Goal:** R7. Released seats go first to waitlisted users in join order, each seat to one entry and each entry at most one offer, otherwise back on sale. Users can join and leave the waitlist and see their position.
 
@@ -933,9 +933,14 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
   - `holds/holds.service.ts`: the free check includes `release_id`
   - `holds/release-hold-seats.ts`: park the seats and create one release job per section (the Part 6 version above)
   - `events.repository.ts`: a parked seat shows as `held`
-  - `me.repository.ts`: `listWaitlistEntries`, and `from_waitlist_entry_id` on the active hold; `me.controller.ts`: `waitlist` and `fromWaitlist` in the body
+  - `me.repository.ts`: `listWaitlistEntries`, and `from_waitlist_entry_id` on the active hold; `me.service.ts` calls it; `me.controller.ts`: `waitlist` and `fromWaitlist` in the body
+  - `database/pg-errors.ts`: the name `waitlist_one_waiting_per_user_section`
   - `worker/worker.module.ts` (also lists `WaitlistRepository` and `WaitlistLoop`), `app.module.ts`
-  - `t2-confirm-vs-expiry.int-spec.ts`: also check exactly one `seat_releases` row when expiry wins
+  - `t2-confirm-vs-expiry.int-spec.ts`: also check exactly one `seat_releases` row when expiry wins (and none when confirm wins)
+  - `holds.int-spec.ts`: the `/me` body has `fromWaitlist` and `waitlist`; after a cancel, the `seat_releases` row exists at once and the seats become `free` within 3 s (they are parked first)
+  - `expiry.int-spec.ts`: the same for an expiry, plus exactly one processed `seat_releases` row per hold and section
+  - `test/support/invariants.ts`: "a waitlist entry with more than one offer"
+  - `api/AGENTS.md` (Layout: `src/waitlist/`, the new worker files, `/me`, parked seats); `docker-compose.yml` (comments only)
 
 **Details**
 - `POST /events/:eventId/waitlist`:
@@ -947,7 +952,7 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 - `DELETE /waitlist/:entryId`: the service checks the UUID (else 404), then `waitlistRepository.cancelWaitingEntry`: `UPDATE … SET status = 'cancelled' WHERE id = $1 AND user_id = $2 AND status = 'waiting'`.
   - No row: `waitlistRepository.findEntry`. Service: the entry doesn't exist for this user → 404 WAITLIST_ENTRY_NOT_FOUND; otherwise 204 with no change.
   - Otherwise 204.
-- The waitlist worker: the `processOneRelease` flow above, with every statement in `waitlist.repository.ts` except the offer hold's insert (`holdsRepository.insertHold`). `WaitlistLoop` is shaped like `ExpiryLoop` and gets the pool, both repositories and Redis injected.
+- The waitlist worker: the `processOneRelease` flow above, with every statement in `waitlist.repository.ts` except the offer hold's insert (`holdsRepository.insertHold`). `WaitlistLoop` is shaped like `ExpiryLoop` and gets the pool and both repositories injected (Redis comes in Part 7, with the crash point).
 
 **Migration:** 3 (waitlist_entries, holds.from_waitlist_entry_id, seat_releases, seats.release_id)
 
@@ -961,10 +966,11 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
   - **user with an active hold is skipped** and keeps waiting
   - **offer expires** (move `expires_at`) → the seats go to the next entry, and the first entry stays `offered` with no second offer
   - invariants pass
+  - Each offer test uses its own `createTestEvent()`, and the first-fit, no-fit and offer-expires tests first book the section through the API (filler users hold and confirm 6 seats each), because "free seats in that section" counts all 100 seats of a fresh section.
 
 **Done when**
 1. `npm test` green (unit and integration).
-2. Manual (two users with curl): alice holds A-1-1..A-1-2; bob joins section A with count 2; alice cancels; within about 1 s `GET /me` for bob shows an `activeHold` with `"fromWaitlist":true`.
+2. Manual (two users with curl): alice holds A-1-3..A-1-4 (A-1-1..A-1-2 were booked by Part 3's manual check); bob joins section A with count 2; alice cancels; within about 1 s `GET /me` for bob shows an `activeHold` with `"fromWaitlist":true`.
 3. `docker compose exec postgres psql -U booking -d booking -c "SELECT id, section, reason, processed_at, offers_made FROM seat_releases ORDER BY id DESC LIMIT 5"` shows processed jobs.
 
 ---
@@ -977,7 +983,7 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 **Files**
 - Create: `api/src/worker/fault-injection.ts`, `api/test/t3-worker-crash.int-spec.ts`, `api/test/expiry-crash.int-spec.ts`
 - Change:
-  - `process-one-release.ts` and `expire-one-hold.ts`: call `crashIfRequested(...)` right after the first write (`'after-first-offer-write'`, `'after-first-expiry-write'`). `expireOneHold` therefore changes from `(pool, holdsRepository)` to `(pool, holdsRepository, redis, workerName)`, and `expiry.loop.ts` passes the new arguments.
+  - `process-one-release.ts` and `expire-one-hold.ts`: call `crashIfRequested(...)` right after the first write (`'after-first-offer-write'`, `'after-first-expiry-write'`). `expireOneHold` therefore changes from `(pool, holdsRepository)` to `(pool, holdsRepository, redis, workerName)`, and `processOneRelease` from `(pool, holdsRepository, waitlistRepository)` to `(pool, holdsRepository, waitlistRepository, redis, workerName)`. `expiry.loop.ts` and `waitlist.loop.ts` get `REDIS` injected and pass the new arguments; `worker/worker.module.ts` imports `RedisModule`.
   - `t2-confirm-vs-expiry.int-spec.ts`: calls `expireOneHold(pool, holdsRepository, redis, 't2-test')` with the test's Redis client, so T2 keeps compiling and passing in this same part. T2 never arms a crash flag, so its calls never crash.
   - `worker.ts`: on boot, `SET worker:<WORKER_NAME>:booted-at <ISO time>`
   - `config.ts`: `FAULT_INJECTION`
@@ -1225,3 +1231,8 @@ Add one line per mistake as we go: part, what the AI got wrong, how we noticed, 
 | 4 | Done when #3 predicted a roughly even T2 split ("confirm won 22, expiry won 28"). Real runs: confirm 41–45, expiry 5–9. The confirm reaches the database within a few ms, so most of the 0–20 ms window falls on its side. | Running T2 five times (host and `tools`). | Window kept at 0–20 ms (decided after Part 4): both outcomes happen in every run. |
 | 5 | Part 5's file list left out `api/AGENTS.md` again (the same gap as Part 4). | Planning Part 5. | Added the rate limiter and the Redis fail-fast options to AGENTS.md. |
 | 5 | Assumption 15 said every hold request that reaches the API counts toward the limit. A malformed JSON body never reaches the limiter: Express's JSON parser answers 400 before Nest's guard and controller run. A missing X-User-Id doesn't count either. | Reading the request order while planning Part 5; confirmed by sending 11 malformed requests, after which the same user still had 10 requests left. | Assumption 15 reworded: requests that reach the hold handler count; malformed JSON and a missing/invalid X-User-Id don't. |
+| 6 | Part 6's tests didn't account for parked seats. `holds.int-spec.ts` ("cancel → seats free at once") and `expiry.int-spec.ts` ("once expired, seats are already free") break once released seats are kept back for the waitlist (Assumption 6). Asserting `held` right after a cancel would be flaky too, because the worker can be faster than the test. | Reading the existing tests while planning Part 6, before writing code. | Right after the cancel or expiry, the tests check in SQL that the `seat_releases` row exists (same transaction, so the release really was immediate), then wait up to 3 s for the seats to become `free`. |
+| 6 | Part 6's file list missed `holds.int-spec.ts` (it compares the whole `/me` body, which gains `fromWaitlist` and `waitlist`), `me.service.ts`, `pg-errors.ts`, `test/support/invariants.ts` (the "more than one offer" check from the Testing strategy was never assigned to a part), and `api/AGENTS.md` for the third part in a row. | Planning Part 6. | All added to Part 6's file list and changed. |
+| 6 | The plan passed `redis, workerName` to `processOneRelease` and injected Redis into `WaitlistLoop` in Part 6, but nothing uses them until Part 7's crash point. For `expireOneHold`, Part 4 had already put the same arguments off to Part 7. | Planning Part 6. | Put off to Part 7 for both functions; the flow heading and Parts 6 and 7 updated. |
+| 6 | Done when #2 had alice hold A-1-1..A-1-2 on the demo event, but Part 3's manual check had already booked those seats for alice, so the check would get 409. | A SQL look at the demo event while planning Part 6. | The check uses A-1-3..A-1-4. |
+| 6 | The first-fit, no-fit and offer-expires tests can't work on a fresh event as described: "free seats in that section" counts all 100 seats, so every entry always fits and every waiting entry gets an offer at once. | Planning the tests. | These tests first book the section through the API (filler users, 6 seats each), the way T3 is planned. Each offer test gets its own event. |

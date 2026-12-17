@@ -5,7 +5,8 @@ import { findInvariantViolations } from './support/invariants';
 import { createTestEvent } from './support/test-event';
 import { waitFor } from './support/wait-for';
 
-// The real worker processes (worker-1, worker-2) expire due holds and free their seats.
+// The real worker processes (worker-1, worker-2) expire due holds and release their seats;
+// with nobody on the waitlist, the seats go back on sale.
 // This test only moves expires_at and watches; it never runs the expiry itself.
 let eventId: string;
 const runId = randomUUID().slice(0, 8);
@@ -57,7 +58,24 @@ async function seatStatuses(viewer: string): Promise<Map<string, string>> {
   );
 }
 
-it('two holds due at the same moment: the workers expire each one once and free its seats; a hold not yet due stays active', async () => {
+type ReleaseRow = {
+  hold_id: string;
+  section: string;
+  reason: string;
+  processed: boolean;
+  offers_made: number | null;
+};
+
+async function readReleases(holdIds: string[]): Promise<ReleaseRow[]> {
+  const result = await db.query<ReleaseRow>(
+    `SELECT hold_id, section, reason, processed_at IS NOT NULL AS processed, offers_made
+     FROM seat_releases WHERE hold_id = ANY($1::uuid[]) ORDER BY section`,
+    [holdIds],
+  );
+  return result.rows;
+}
+
+it('two holds due at the same moment: the workers expire each one once and release its seats once; a hold not yet due stays active', async () => {
   const first = await hold(user('first'), ['A-1-1', 'A-1-2']);
   const second = await hold(user('second'), ['B-1-1']);
   const notDue = await hold(user('not-due'), ['C-1-1']);
@@ -77,12 +95,30 @@ it('two holds due at the same moment: the workers expire each one once and free 
     { timeoutMs: 3000, message: 'both due holds expired by the workers' },
   );
 
-  // The status change and the release happen in one transaction,
-  // so once the hold is expired its seats are already free.
+  // The status change and the release happen in one transaction, so once a hold is
+  // expired its release job (one per section) already exists.
+  expect(
+    (await readReleases([first, second])).map((row) => [
+      row.hold_id,
+      row.section,
+      row.reason,
+    ]),
+  ).toEqual([
+    [first, 'A', 'expired'],
+    [second, 'B', 'expired'],
+  ]);
+
+  // Nobody waits in sections A or B, so the waitlist worker puts the seats back on sale.
+  await waitFor(
+    async () => {
+      const statuses = await seatStatuses(user('viewer'));
+      return ['A-1-1', 'A-1-2', 'B-1-1'].every(
+        (seatId) => statuses.get(seatId) === 'free',
+      );
+    },
+    { timeoutMs: 3000, message: 'the expired seats are free again' },
+  );
   const statuses = await seatStatuses(user('viewer'));
-  expect(statuses.get('A-1-1')).toBe('free');
-  expect(statuses.get('A-1-2')).toBe('free');
-  expect(statuses.get('B-1-1')).toBe('free');
 
   // ended_at is set, not before the expiry time...
   const atExpiry = await readHolds([first, second]);
@@ -96,6 +132,24 @@ it('two holds due at the same moment: the workers expire each one once and free 
   // A second expiry of the same hold would overwrite it.
   await new Promise((resolve) => setTimeout(resolve, 1500));
   expect(await readHolds([first, second])).toEqual(atExpiry);
+
+  // Each hold was released exactly once: one processed job per hold and section, no offers.
+  expect(await readReleases([first, second])).toEqual([
+    {
+      hold_id: first,
+      section: 'A',
+      reason: 'expired',
+      processed: true,
+      offers_made: 0,
+    },
+    {
+      hold_id: second,
+      section: 'B',
+      reason: 'expired',
+      processed: true,
+      offers_made: 0,
+    },
+  ]);
 
   // R4: a hold that hasn't reached its expiry time is left alone.
   const [notDueRow] = await readHolds([notDue]);

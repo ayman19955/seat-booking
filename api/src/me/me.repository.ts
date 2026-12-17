@@ -6,6 +6,7 @@ export type ActiveHoldRow = {
   event_id: string;
   seat_ids: string[];
   expires_at: Date;
+  from_waitlist_entry_id: string | null; // set when the hold is a waitlist offer
 };
 
 export type BookingRow = {
@@ -13,6 +14,15 @@ export type BookingRow = {
   event_id: string;
   seat_ids: string[];
   created_at: Date;
+};
+
+export type WaitlistEntryRow = {
+  id: string;
+  event_id: string;
+  section: string;
+  seat_count: number;
+  status: 'waiting' | 'offered';
+  position: number | null; // null unless waiting
 };
 
 // SQL for GET /me: what the user has right now, across all events.
@@ -26,7 +36,7 @@ export class MeRepository {
     userId: string,
   ): Promise<ActiveHoldRow | null> {
     const result = await db.query<ActiveHoldRow>(
-      `SELECT id, event_id, seat_ids, expires_at
+      `SELECT id, event_id, seat_ids, expires_at, from_waitlist_entry_id
        FROM holds
        WHERE user_id = $1 AND status = 'active' AND expires_at > clock_timestamp()
        ORDER BY created_at DESC
@@ -43,6 +53,28 @@ export class MeRepository {
        FROM bookings
        WHERE user_id = $1
        ORDER BY created_at, id`,
+      [userId],
+    );
+    return result.rows;
+  }
+
+  // The user's waitlist entries that are waiting or offered (not cancelled), in join order.
+  // position: how many waiting entries in the same event and section joined at or before
+  // this one (1 = next in line). Only waiting entries have a position.
+  async listWaitlistEntries(
+    db: Queryable,
+    userId: string,
+  ): Promise<WaitlistEntryRow[]> {
+    const result = await db.query<WaitlistEntryRow>(
+      `SELECT w.id, w.event_id, w.section, w.seat_count, w.status,
+         CASE WHEN w.status = 'waiting' THEN
+           (SELECT count(*)::int FROM waitlist_entries o
+            WHERE o.event_id = w.event_id AND o.section = w.section
+              AND o.status = 'waiting' AND o.seq <= w.seq)
+         END AS position
+       FROM waitlist_entries w
+       WHERE w.user_id = $1 AND w.status <> 'cancelled'
+       ORDER BY w.seq`,
       [userId],
     );
     return result.rows;
