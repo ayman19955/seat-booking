@@ -900,7 +900,7 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 ---
 
 ### Part 5: Rate limit + T4
-**Status:** not started
+**Status:** done
 
 **Goal:** R8: at most 10 hold requests per user per minute across both instances, otherwise 429 with `Retry-After`.
 
@@ -1176,7 +1176,7 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 12. `position` counts waiting entries only (1 = next in line) and is `null` for offered entries. `/me` lists waiting and offered entries, not cancelled ones.
 13. `GET /me` covers all events. `activeHold` is the user's most recent active, unexpired hold. Items carry `eventId`. `serverTime` is added for the countdown.
 14. A seat booked by the viewer shows as `booked`: TASK defines `mine` as "held by me".
-15. **Rate limit:** every hold request that reaches the API counts, including invalid ones and idempotent replays, in a sliding 60-second window. Rejected (429) requests don't count. If Redis is down, hold requests fail with 503 instead of skipping the limit.
+15. **Rate limit:** every hold request that reaches the hold handler counts, including invalid bodies (bad seat ids, an unknown event) and idempotent replays, in a sliding 60-second window; a malformed JSON body or a missing/invalid X-User-Id is rejected before that and doesn't count. Rejected (429) requests don't count. If Redis is down, hold requests fail with 503 instead of skipping the limit.
 16. **T4:** "accepted" means "not rate limited"; the accepted requests may still answer 201 or 409.
 17. **Idempotency:**
     - keys are per user and shared by both endpoints; the stored hash includes method and path, so reusing a key on the other endpoint gets 422
@@ -1223,3 +1223,5 @@ Add one line per mistake as we go: part, what the AI got wrong, how we noticed, 
 | 4 | Part 4's file list left out `api/AGENTS.md`, though Parts 2 and 3 added each new folder to its Layout. | Planning Part 4. | Added the worker lines to AGENTS.md and to the file list. |
 | 4 | While planning Part 4, the AI said T2 needs `import 'reflect-metadata'` to load `HoldsRepository` outside Nest, because "only `@nestjs/core` loads it". Wrong: `@nestjs/common/index.js` loads it too. The AI's search used a file filter that skipped that file. | A one-line Node check during the Part 4 checks: `Reflect.defineMetadata` exists right after `require('@nestjs/common')`, and T2 passes without the import. | Import removed; T2 is as the plan wrote it. |
 | 4 | Done when #3 predicted a roughly even T2 split ("confirm won 22, expiry won 28"). Real runs: confirm 41–45, expiry 5–9. The confirm reaches the database within a few ms, so most of the 0–20 ms window falls on its side. | Running T2 five times (host and `tools`). | Window kept at 0–20 ms (decided after Part 4): both outcomes happen in every run. |
+| 5 | Part 5's file list left out `api/AGENTS.md` again (the same gap as Part 4). | Planning Part 5. | Added the rate limiter and the Redis fail-fast options to AGENTS.md. |
+| 5 | Assumption 15 said every hold request that reaches the API counts toward the limit. A malformed JSON body never reaches the limiter: Express's JSON parser answers 400 before Nest's guard and controller run. A missing X-User-Id doesn't count either. | Reading the request order while planning Part 5; confirmed by sending 11 malformed requests, after which the same user still had 10 requests left. | Assumption 15 reworded: requests that reach the hold handler count; malformed JSON and a missing/invalid X-User-Id don't. |
