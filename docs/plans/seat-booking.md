@@ -671,7 +671,7 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 ## Parts
 
 ### Part 1: Skeleton (Docker, nginx, migrations, seed, /health)
-**Status:** not started
+**Status:** done
 
 **Goal:** from a fresh clone, `docker compose up --build` starts postgres and redis, runs migrations and the seed once, starts api-1 and api-2 behind nginx on :8080, and `/health` answers. Workers and the web page come later.
 
@@ -1124,4 +1124,7 @@ Add one line per mistake as we go: part, what the AI got wrong, how we noticed, 
 
 | Part | What was wrong | How we found it | Fix |
 |------|----------------|-----------------|-----|
-| | | | |
+| 1 | Done when #1 uses `docker compose ps`, which hides exited containers, so the `migrate` job (exit 0) doesn't show. | Running the check. | Use `docker compose ps -a`. |
+| 1 | nginx.conf had no `zone` in the upstream. Without it every nginx worker process keeps its own round-robin turn, so two separate requests can both go to api-1 (Done when #2 could fail). | Reading nginx's upstream docs while preparing Part 1, before it failed. | Added `zone api 64k;`. 10 separate `curl.exe` calls now alternate api-1/api-2 strictly. |
+| 1 | nginx keeps idle upstream connections for 60 s, but Node closes them after 5 s (`keepAliveTimeout` = 5000). Reusing one just as Node closes it gives a 502, and with `max_fails=1` that instance is skipped for 10 s. | Checking Node's default against nginx's while preparing Part 1. Not reproduced: it's a timing race. | Added `keepalive_timeout 4s;` to the upstream. |
+| 1 | The plan didn't restart nginx when the API containers are recreated. I predicted nginx would keep their old IPs; in practice the IPs stayed the same. The real problem was different: nginx sent requests to the APIs while they were still starting, `max_fails=1` marked both down, and every request got 502 "no live upstreams" for 10 s. | Recreating api-1/api-2 by hand with `docker compose up -d --force-recreate api-1 api-2`. | `restart: true` on nginx's `depends_on`. With the normal `docker compose up -d --build`, compose now stops nginx, recreates the APIs, waits until healthy, then starts nginx: 200 right away. (It doesn't trigger when you name only `api-1 api-2` in the command.) |

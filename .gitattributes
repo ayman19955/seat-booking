@@ -1,0 +1,2 @@
+# LF line endings everywhere: CRLF breaks shell commands and config files inside Linux containers.
+* text=auto eol=lf

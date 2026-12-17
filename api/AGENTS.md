@@ -27,7 +27,25 @@ A route handler can return a web `Response`, a `ReadableStream` or an async gene
 
 Nest's packages are ESM only. A CommonJS project loads them through `require(esm)`, which needs Node.js 20.19+ or 22.12+, and doesn't have to convert (https://docs.nestjs.com/migration-guide.md).
 
-In this project, `src/main.ts` creates the app and listens on `PORT` (3000 by default), `src/app.module.ts` is the root module that imports the others, and `AppController` and `AppService` are samples. Unit tests sit beside the code as `*.spec.ts` and the e2e test is in `test/`; Jest runs them (`npm test`, `npm run test:e2e`).
+This project is a CommonJS Nest app (relative imports have no `.js` extension). The plan it follows is `../docs/plans/seat-booking.md`; the requirements are in `../docs/TASK.md`.
+
+Layout:
+
+- `src/main.ts` creates the API app: sets the `X-Instance` header on every response, enables shutdown hooks, listens on `config.port`.
+- `src/app.module.ts` is the root module; it imports one module per feature folder.
+- `src/config.ts` reads the environment once (`PORT`, `INSTANCE_NAME`, `DATABASE_URL`, `DB_POOL_SIZE`, `REDIS_URL`) and exports a typed `config` object.
+- `src/database/database.module.ts` provides one `pg` Pool per process under the token `PG_POOL`; `src/redis/redis.module.ts` provides one ioredis client under `REDIS`. Feature modules import them; there are no global modules.
+- `src/health/` is `GET /health` (checks PostgreSQL and Redis).
+- `src/db/venue.ts` creates an event with its 500 seats; `src/db/seed.ts` is the seed script.
+- `migrations/` holds plain `.sql` migrations (`-- Up Migration` / `-- Down Migration`) run by node-pg-migrate. Database access is hand-written SQL with `pg`; there is no ORM.
+- Unit tests sit beside the code as `src/**/*.spec.ts`. Integration tests are `test/**/*.int-spec.ts`; they call the running docker compose stack (HTTP through nginx, plus SQL and Redis for setup and checks) using the helpers in `test/support/`.
+
+Scripts:
+
+- `npm run build`: compile to `dist/`.
+- `npm run migrate`: apply pending migrations (needs `DATABASE_URL`). `npm run migrate:create -- <name>`: new `.sql` migration file.
+- `npm run seed`: create the demo event if it doesn't exist (runs `dist/db/seed.js`, so build first).
+- `npm test`: `test:unit` then `test:integration`. `npm run test:unit` needs no services. `npm run test:integration` needs `docker compose up` running (rebuild with `docker compose up -d --build` after code changes) and runs one file at a time.
 
 When a task says how to test, follow it. When it says nothing, cover the behaviour you change with focused tests rather than adding broad e2e suites.
 

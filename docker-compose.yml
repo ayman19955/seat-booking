@@ -1,0 +1,123 @@
+# `docker compose up --build` starts everything. `docker compose down -v` stops it and wipes the data.
+# Tests from inside Docker: `docker compose run --rm tools`.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    # idle_in_transaction_session_timeout: PostgreSQL drops a connection that sits in an open
+    # transaction for 30 s (for example a hung process), so its row locks can't block forever.
+    command: postgres -c max_connections=200 -c idle_in_transaction_session_timeout=30s
+    environment:
+      POSTGRES_USER: booking
+      POSTGRES_PASSWORD: booking
+      POSTGRES_DB: booking
+    ports:
+      - "5433:5432"   # 5433 on the host, so it doesn't clash with a PostgreSQL already installed there
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U booking -d booking"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379"   # 6380 on the host, so it doesn't clash with a Redis already installed there
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Runs the migrations, then the seed, then exits. The API instances wait until it exited with 0.
+  migrate:
+    build:
+      context: ./api
+      target: runtime
+    command: sh -c "npm run migrate && npm run seed"
+    environment:
+      DATABASE_URL: postgres://booking:booking@postgres:5432/booking
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api-1:
+    build:
+      context: ./api
+      target: runtime
+    command: ["node", "dist/main.js"]
+    environment:
+      INSTANCE_NAME: api-1
+      DATABASE_URL: postgres://booking:booking@postgres:5432/booking
+      DB_POOL_SIZE: "20"
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/health"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  api-2:
+    build:
+      context: ./api
+      target: runtime
+    command: ["node", "dist/main.js"]
+    environment:
+      INSTANCE_NAME: api-2
+      DATABASE_URL: postgres://booking:booking@postgres:5432/booking
+      DB_POOL_SIZE: "20"
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/health"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # The only way in from outside: http://localhost:8080, spread over api-1 and api-2.
+  nginx:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "8080:80"
+    depends_on:
+      # restart: true → when `docker compose up -d --build` recreates an API container, compose stops
+      # nginx first and starts it again once the APIs are healthy. Without it, nginx sends requests to
+      # APIs that are still starting, marks them failed (max_fails=1) and answers 502 for 10 seconds.
+      # It also makes nginx look up the api-1/api-2 addresses again, which it otherwise does only at start.
+      api-1:
+        condition: service_healthy
+        restart: true
+      api-2:
+        condition: service_healthy
+        restart: true
+
+  # Not started by `docker compose up`. Run it with: docker compose run --rm tools
+  # It runs `npm test` inside the Docker network (no Node needed on your machine).
+  tools:
+    build:
+      context: ./api
+      target: build
+    profiles: ["tools"]
+    environment:
+      API_URL: http://nginx
+      DATABASE_URL: postgres://booking:booking@postgres:5432/booking
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      nginx:
+        condition: service_started
+
+volumes:
+  pgdata:
