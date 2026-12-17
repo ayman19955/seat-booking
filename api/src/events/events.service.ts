@@ -25,11 +25,16 @@ export class EventsService {
     return { event, sections };
   }
 
-  async listSeats(eventId: string) {
+  // userId: the viewer, so their own held seats come back as 'mine'.
+  async listSeats(eventId: string, userId: string) {
     const exists = await this.eventsRepository.eventExists(this.pool, eventId);
     if (!exists) {
       throw new ApiError(404, 'EVENT_NOT_FOUND', `Event ${eventId} not found`);
     }
-    return this.eventsRepository.listSeatsWithStatus(this.pool, eventId);
+    return this.eventsRepository.listSeatsWithStatus(
+      this.pool,
+      eventId,
+      userId,
+    );
   }
 }

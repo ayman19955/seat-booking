@@ -49,18 +49,25 @@ export class EventsRepository {
     return result.rows[0].sections ?? [];
   }
 
-  // Every seat of the event with its status, ordered by section, row and seat number.
-  // Every seat is 'free' for now: the hold and booking columns come with the next migration.
+  // Every seat of the event with its status as `userId` sees it, ordered by section,
+  // row and seat number. A seat held by this user is 'mine'; held by anyone else, 'held'.
   async listSeatsWithStatus(
     db: Queryable,
     eventId: string,
+    userId: string,
   ): Promise<SeatRow[]> {
     const result = await db.query<SeatRow>(
-      `SELECT seat_id, section, row_no, seat_no, 'free' AS status
-       FROM seats
-       WHERE event_id = $1
-       ORDER BY section, row_no, seat_no`,
-      [eventId],
+      `SELECT s.seat_id, s.section, s.row_no, s.seat_no,
+         CASE
+           WHEN s.booking_id IS NOT NULL                 THEN 'booked'
+           WHEN s.hold_id IS NOT NULL AND h.user_id = $2 THEN 'mine'
+           WHEN s.hold_id IS NOT NULL                    THEN 'held'
+           ELSE 'free'
+         END AS status
+       FROM seats s LEFT JOIN holds h ON h.id = s.hold_id
+       WHERE s.event_id = $1
+       ORDER BY s.section, s.row_no, s.seat_no`,
+      [eventId, userId],
     );
     return result.rows;
   }

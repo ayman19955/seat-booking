@@ -1,4 +1,4 @@
-import { Controller, Get, Param, UseGuards } from '@nestjs/common';
+import { Controller, Get, Headers, Param, UseGuards } from '@nestjs/common';
 import { UserIdGuard } from '../common/user-id.guard';
 import { EventsService } from './events.service';
 
@@ -23,8 +23,11 @@ export class EventsController {
 
   // GET /events/:eventId/seats → [{ seatId, section, row, number, status }]
   @Get('events/:eventId/seats')
-  async listSeats(@Param('eventId') eventId: string) {
-    const seats = await this.eventsService.listSeats(eventId);
+  async listSeats(
+    @Param('eventId') eventId: string,
+    @Headers('x-user-id') userId: string, // already checked by UserIdGuard
+  ) {
+    const seats = await this.eventsService.listSeats(eventId, userId);
     return seats.map((seat) => ({
       seatId: seat.seat_id,
       section: seat.section,

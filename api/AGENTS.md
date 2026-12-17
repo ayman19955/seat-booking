@@ -43,6 +43,9 @@ Layout:
 - `src/common/`: `ApiError` and `errorBody()` (the one error shape, `{ "error": { "code", "message", ...extra } }`), `ApiErrorFilter` (turns every thrown error into it), `UserIdGuard` (X-User-Id must be 1–50 characters; put `@UseGuards(UserIdGuard)` on each controller class except health).
 - `src/database/queryable.ts`: the `Queryable` interface every repository method takes first.
 - `src/events/`: `GET /events/:eventId` and `GET /events/:eventId/seats` (controller, service, repository).
+- `src/holds/`: `POST /events/:eventId/holds`, `POST /holds/:holdId/confirm`, `DELETE /holds/:holdId`. Also `holds.schemas.ts` (zod body), `holds.responses.ts` (the 201/200 bodies) and `release-hold-seats.ts` (the one function that releases a hold's seats, inside the caller's transaction).
+- `src/me/`: `GET /me` (active hold, bookings, server time).
+- `src/database/pg-errors.ts`: the unique-violation code and constraint names a service matches on; `src/common/is-uuid.ts`: 404 for a malformed id before any SQL runs.
 - `src/config.ts` reads the environment once (`PORT`, `INSTANCE_NAME`, `DATABASE_URL`, `DB_POOL_SIZE`, `REDIS_URL`) and exports a typed `config` object.
 - `src/database/database.module.ts` provides one `pg` Pool per process under the token `PG_POOL`; `src/redis/redis.module.ts` provides one ioredis client under `REDIS`. Feature modules import them; there are no global modules.
 - `src/health/` is `GET /health` (checks PostgreSQL and Redis).

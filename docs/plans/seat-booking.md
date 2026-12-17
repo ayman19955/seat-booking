@@ -830,13 +830,13 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 ---
 
 ### Part 3: Holds (hold, confirm, cancel, GET /me) + T1
-**Status:** not started
+**Status:** done
 
 **Goal:** R1–R6 through the API. Holds are all or nothing, one active hold per user, confirm makes a booking, cancel releases the seats. `/me` shows the active hold and bookings. T1 proves R1 under 200 simultaneous requests.
 
 **Files**
 - Create: `api/src/holds/{holds.module,holds.controller,holds.service,holds.repository,holds.schemas,holds.responses,release-hold-seats}.ts`, `api/src/database/pg-errors.ts`, `api/src/common/is-uuid.ts`, `api/src/me/{me.module,me.controller,me.service,me.repository}.ts`, `api/test/support/invariants.ts`, `api/test/holds.int-spec.ts`, `api/test/t1-same-seat.int-spec.ts`
-- Change: `events.repository.ts` (real seat status in `listSeatsWithStatus`), `app.module.ts`
+- Change: `events.repository.ts` (real seat status in `listSeatsWithStatus`), `events.service.ts` and `events.controller.ts` (pass the viewer's user id through, needed for `mine`), `app.module.ts`, `api/AGENTS.md` (Layout: `src/holds/` and `src/me/`)
 
 **Details:** the flows "POST holds", "confirm", "DELETE", "releaseHoldSeats (Part 3 version)" and "GET /me" (without waitlist) above, split by layer as labeled there.
 - Controller: zod validation, `@HttpCode(201)` for create, `@HttpCode(200)` for confirm (a POST that creates a booking but answers 200 per TASK) and `@HttpCode(204)` for cancel. The 201 and 200 bodies come from `holds.responses.ts`.
@@ -1218,3 +1218,4 @@ Add one line per mistake as we go: part, what the AI got wrong, how we noticed, 
 | 1 | nginx keeps idle upstream connections for 60 s, but Node closes them after 5 s (`keepAliveTimeout` = 5000). Reusing one just as Node closes it gives a 502, and with `max_fails=1` that instance is skipped for 10 s. | Checking Node's default against nginx's while preparing Part 1. Not reproduced: it's a timing race. | Added `keepalive_timeout 4s;` to the upstream. |
 | 1 | The plan didn't restart nginx when the API containers are recreated. I predicted nginx would keep their old IPs; in practice the IPs stayed the same. The real problem was different: nginx sent requests to the APIs while they were still starting, `max_fails=1` marked both down, and every request got 502 "no live upstreams" for 10 s. | Recreating api-1/api-2 by hand with `docker compose up -d --force-recreate api-1 api-2`. | `restart: true` on nginx's `depends_on`. With the normal `docker compose up -d --build`, compose now stops nginx, recreates the APIs, waits until healthy, then starts nginx: 200 right away. (It doesn't trigger when you name only `api-1 api-2` in the command.) |
 | 2 | The plan checked "500 seats, all free" on the demo event. Part 3's manual check books seats in that event, so from then on the test would fail on every run. `createTestEvent()`, which the testing rules say every test file uses, was only planned for Part 3. | Reading Part 3's Done when while planning Part 2, before it failed. | `test/support/test-event.ts` moved from Part 3 to Part 2. The seat checks run on a fresh `test-<uuid>` event; the exact event body is still checked on the demo event, which never changes. |
+| 3 | Part 3's file list only changed `events.repository.ts` for the real seat status. But `mine` needs the viewer's user id, and Part 2's `EventsController.listSeats` and `EventsService.listSeats` never passed it to the repository. | Reading Part 2's events code while planning Part 3, before writing any code. | `events.controller.ts` reads `X-User-Id` and `events.service.ts` passes it to `listSeatsWithStatus(db, eventId, userId)`. Both added to Part 3's file list. |
