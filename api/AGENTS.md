@@ -29,10 +29,20 @@ Nest's packages are ESM only. A CommonJS project loads them through `require(esm
 
 This project is a CommonJS Nest app (relative imports have no `.js` extension). The plan it follows is `../docs/plans/seat-booking.md`; the requirements are in `../docs/TASK.md`.
 
+Layers (see "Layers" in the plan). Each feature folder has three:
+
+- **Controller** (`*.controller.ts`): HTTP only. The guard, reading headers, zod validation (400), the rate-limit check, status codes, writing the response body. Never SQL, transactions or business decisions.
+- **Service** (`*.service.ts`): business rules and the transaction (`pool.connect()`, `BEGIN` / `COMMIT` / `ROLLBACK`), the lock order, and every business error (`ApiError`). Never SQL text, never `req` / `res`.
+- **Repository** (`*.repository.ts`): SQL only, one method per statement, first parameter `db: Queryable` (the pool or the transaction's client, from the service). Returns typed rows or a row count. Never opens a transaction, throws an `ApiError` or calls another repository; database errors pass through.
+- A module lists every repository it uses in its own `providers` (another feature's too). Feature modules never import each other.
+
 Layout:
 
-- `src/main.ts` creates the API app: sets the `X-Instance` header on every response, enables shutdown hooks, listens on `config.port`.
+- `src/main.ts` creates the API app: sets the `X-Instance` header on every response, registers `ApiErrorFilter` for all routes, enables CORS, enables shutdown hooks, listens on `config.port`.
 - `src/app.module.ts` is the root module; it imports one module per feature folder.
+- `src/common/`: `ApiError` and `errorBody()` (the one error shape, `{ "error": { "code", "message", ...extra } }`), `ApiErrorFilter` (turns every thrown error into it), `UserIdGuard` (X-User-Id must be 1–50 characters; put `@UseGuards(UserIdGuard)` on each controller class except health).
+- `src/database/queryable.ts`: the `Queryable` interface every repository method takes first.
+- `src/events/`: `GET /events/:eventId` and `GET /events/:eventId/seats` (controller, service, repository).
 - `src/config.ts` reads the environment once (`PORT`, `INSTANCE_NAME`, `DATABASE_URL`, `DB_POOL_SIZE`, `REDIS_URL`) and exports a typed `config` object.
 - `src/database/database.module.ts` provides one `pg` Pool per process under the token `PG_POOL`; `src/redis/redis.module.ts` provides one ioredis client under `REDIS`. Feature modules import them; there are no global modules.
 - `src/health/` is `GET /health` (checks PostgreSQL and Redis).

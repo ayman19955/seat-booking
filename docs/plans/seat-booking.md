@@ -789,12 +789,12 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 ---
 
 ### Part 2: Request basics (X-User-Id, error format, CORS, event and seat reads)
-**Status:** not started
+**Status:** done
 
 **Goal:** every request follows the same rules. A missing or bad X-User-Id gets an error in TASK's format. Errors always look like `{ "error": { "code", "message" } }`. The browser page will be allowed to call the API. The two read endpoints work.
 
 **Files**
-- Create: `api/src/common/api-error.ts`, `api-error.filter.ts`, `user-id.guard.ts`; `api/src/database/queryable.ts`; `api/src/events/{events.module,events.controller,events.service,events.repository}.ts`; `api/test/read-endpoints.int-spec.ts`
+- Create: `api/src/common/api-error.ts`, `api-error.filter.ts`, `user-id.guard.ts`; `api/src/database/queryable.ts`; `api/src/events/{events.module,events.controller,events.service,events.repository}.ts`; `api/test/support/test-event.ts`; `api/test/read-endpoints.int-spec.ts`
 - Change: `api/src/main.ts` (`app.useGlobalFilters(new ApiErrorFilter())`, `app.enableCors(...)`), `api/src/app.module.ts`, `api/AGENTS.md` (Layout: the three layers from "Layers", so later sessions follow them)
 
 **Details**
@@ -817,7 +817,7 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 - Every endpoint without X-User-Id → 400 INVALID_REQUEST in the error format. 51 characters → 400. 50 characters → OK.
 - Unknown event → 404 EVENT_NOT_FOUND.
 - The event body exactly: `startsAt` `2027-06-20T17:00:00.000Z`, `timezone` `Asia/Amman`, `sections` A–E.
-- 500 seats, all free. `B-4-7` has section B, row 4, number 7.
+- On a fresh test event (`createTestEvent()`): 500 seats, all free. `B-4-7` has section B, row 4, number 7.
 - Unknown route → 404 NOT_FOUND in the error format.
 - CORS preflight (`OPTIONS` with `Origin: http://localhost:3000`) allowed, and `Access-Control-Expose-Headers` includes `Retry-After`.
 
@@ -835,7 +835,7 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 **Goal:** R1–R6 through the API. Holds are all or nothing, one active hold per user, confirm makes a booking, cancel releases the seats. `/me` shows the active hold and bookings. T1 proves R1 under 200 simultaneous requests.
 
 **Files**
-- Create: `api/src/holds/{holds.module,holds.controller,holds.service,holds.repository,holds.schemas,holds.responses,release-hold-seats}.ts`, `api/src/database/pg-errors.ts`, `api/src/common/is-uuid.ts`, `api/src/me/{me.module,me.controller,me.service,me.repository}.ts`, `api/test/support/{test-event,invariants}.ts`, `api/test/holds.int-spec.ts`, `api/test/t1-same-seat.int-spec.ts`
+- Create: `api/src/holds/{holds.module,holds.controller,holds.service,holds.repository,holds.schemas,holds.responses,release-hold-seats}.ts`, `api/src/database/pg-errors.ts`, `api/src/common/is-uuid.ts`, `api/src/me/{me.module,me.controller,me.service,me.repository}.ts`, `api/test/support/invariants.ts`, `api/test/holds.int-spec.ts`, `api/test/t1-same-seat.int-spec.ts`
 - Change: `events.repository.ts` (real seat status in `listSeatsWithStatus`), `app.module.ts`
 
 **Details:** the flows "POST holds", "confirm", "DELETE", "releaseHoldSeats (Part 3 version)" and "GET /me" (without waitlist) above, split by layer as labeled there.
@@ -1217,3 +1217,4 @@ Add one line per mistake as we go: part, what the AI got wrong, how we noticed, 
 | 1 | nginx.conf had no `zone` in the upstream. Without it every nginx worker process keeps its own round-robin turn, so two separate requests can both go to api-1 (Done when #2 could fail). | Reading nginx's upstream docs while preparing Part 1, before it failed. | Added `zone api 64k;`. 10 separate `curl.exe` calls now alternate api-1/api-2 strictly. |
 | 1 | nginx keeps idle upstream connections for 60 s, but Node closes them after 5 s (`keepAliveTimeout` = 5000). Reusing one just as Node closes it gives a 502, and with `max_fails=1` that instance is skipped for 10 s. | Checking Node's default against nginx's while preparing Part 1. Not reproduced: it's a timing race. | Added `keepalive_timeout 4s;` to the upstream. |
 | 1 | The plan didn't restart nginx when the API containers are recreated. I predicted nginx would keep their old IPs; in practice the IPs stayed the same. The real problem was different: nginx sent requests to the APIs while they were still starting, `max_fails=1` marked both down, and every request got 502 "no live upstreams" for 10 s. | Recreating api-1/api-2 by hand with `docker compose up -d --force-recreate api-1 api-2`. | `restart: true` on nginx's `depends_on`. With the normal `docker compose up -d --build`, compose now stops nginx, recreates the APIs, waits until healthy, then starts nginx: 200 right away. (It doesn't trigger when you name only `api-1 api-2` in the command.) |
+| 2 | The plan checked "500 seats, all free" on the demo event. Part 3's manual check books seats in that event, so from then on the test would fail on every run. `createTestEvent()`, which the testing rules say every test file uses, was only planned for Part 3. | Reading Part 3's Done when while planning Part 2, before it failed. | `test/support/test-event.ts` moved from Part 3 to Part 2. The seat checks run on a fresh `test-<uuid>` event; the exact event body is still checked on the demo event, which never changes. |
