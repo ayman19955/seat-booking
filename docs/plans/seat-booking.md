@@ -54,7 +54,7 @@ This plan covers the whole repo: the stack, the folder layout, the full database
 |------|--------|-----|
 | Runtime | Node 24 (Docker `node:24-alpine`) | NestJS 12 packages are ESM-only. Our CommonJS project loads them through `require(esm)`, which needs Node ≥ 22.12. |
 | API | NestJS 12, Express adapter (as generated) | Required by TASK. |
-| Database access | **`pg` (node-postgres) with hand-written SQL** | Most of the correctness here is in SQL: conditional updates, row locks, `SKIP LOCKED`, partial unique indexes. With `pg`, each statement in the code is exactly what PostgreSQL runs. Each query gets a small inline row type. Without an ORM, nothing can create or change tables by itself. |
+| Database access | **`pg` (node-postgres) with hand-written SQL** | Most of the correctness here is in SQL: conditional updates, row locks, `SKIP LOCKED`, partial unique indexes. With `pg`, each statement in the code is exactly what PostgreSQL runs. Every statement is one repository method with a small row type (see "Layers"). Without an ORM, nothing can create or change tables by itself. |
 | Migrations | **`node-pg-migrate`, migrations as plain `.sql` files** | Like `php artisan migrate`: it records applied files in a `pgmigrations` table, runs each file in a transaction, and takes a lock so two runners never collide. We write all the SQL ourselves. |
 | Redis client | `ioredis` | Runs Lua scripts, which the atomic rate limit needs. |
 | Validation | `zod`, called explicitly with `schema.safeParse(body)` in the controller | Rules read like Laravel validation rules, and we build the 400 error in our own format. No pipe hides what happens. |
@@ -72,7 +72,11 @@ This plan covers the whole repo: the stack, the folder layout, the full database
 |---------|------|
 | Service provider + route group | Nest **module** (`events.module.ts`): lists a feature's controllers and providers |
 | Controller | Nest **controller**: decorators like `@Get('events/:eventId')` replace `routes/api.php` |
-| Class resolved from the container | Nest **provider** (`@Injectable()` service), injected through the constructor |
+| Class resolved from the container | Nest **provider** (`@Injectable()` service or repository), injected through the constructor |
+| Service class + `DB::transaction()` | `*.service.ts`: business rules, with `BEGIN` / `COMMIT` / `ROLLBACK` written out |
+| Repository class (queries only) | `*.repository.ts`: one method per SQL statement; the service hands it the transaction's client |
+| API Resource (`HoldResource`) | `holds/holds.responses.ts`: the hold and confirm response bodies |
+| Job class with `handle()` | `expireOneHold()` / `processOneRelease()`: own their transaction, use the repositories |
 | Middleware that can block (`auth`) | Nest **guard** (`UserIdGuard`), runs before the controller method |
 | `Handler::render()` | Nest **exception filter** (`ApiErrorFilter`): turns every thrown error into our JSON |
 | `FormRequest` rules | A `zod` schema plus `safeParse` in the controller |
@@ -132,31 +136,37 @@ Your proposal holds up. These are the changes and additions:
 │   │   ├── app.module.ts                   – root module of the API; imports the feature modules
 │   │   ├── config.ts                       – reads and checks environment variables once; exports a typed object
 │   │   ├── database/database.module.ts     – one pg Pool per process (token PG_POOL); ends it on shutdown
-│   │   ├── database/pg-errors.ts           – '23505' (unique violation) and the constraint names we turn into API errors
+│   │   ├── database/queryable.ts           – interface Queryable: what every repository method takes first (the pool, or a client in a transaction)
+│   │   ├── database/pg-errors.ts           – '23505' (unique violation) and the constraint names; services use it to pick the API error
 │   │   ├── redis/redis.module.ts           – one ioredis client per process (token REDIS)
 │   │   ├── common/api-error.ts             – class ApiError(status, code, message, extra?, headers?) and errorBody()
 │   │   ├── common/api-error.filter.ts      – turns every thrown error into { "error": { "code", "message", ... } }
 │   │   ├── common/user-id.guard.ts         – X-User-Id must be 1–50 characters, else 400 INVALID_REQUEST
-│   │   ├── common/is-uuid.ts               – lets us answer 404 for a malformed id instead of a PostgreSQL error
-│   │   ├── health/health.controller.ts     – GET /health: SELECT 1 and PING, no X-User-Id needed
-│   │   ├── events/events.controller.ts     – GET /events/:eventId, GET /events/:eventId/seats
-│   │   ├── events/events.service.ts        – the two read queries (seat status computed in SQL)
-│   │   ├── holds/holds.controller.ts       – POST /events/:eventId/holds, POST /holds/:holdId/confirm, DELETE /holds/:holdId
-│   │   ├── holds/holds.service.ts          – the hold, confirm and cancel transactions
+│   │   ├── common/is-uuid.ts               – lets a service answer 404 for a malformed id before any SQL runs
+│   │   ├── health/health.controller.ts     – GET /health: SELECT 1 and PING, no X-User-Id needed (checks connections, so no repository)
+│   │   ├── events/events.controller.ts     – GET /events/:eventId, GET /events/:eventId/seats; writes the response bodies
+│   │   ├── events/events.service.ts        – EVENT_NOT_FOUND; calls the repository with the pool
+│   │   ├── events/events.repository.ts     – eventExists, findEvent, listSections, listSeatsWithStatus (seat status computed in SQL)
+│   │   ├── holds/holds.controller.ts       – POST /events/:eventId/holds, POST /holds/:holdId/confirm, DELETE /holds/:holdId: rate limit, validation, status codes
+│   │   ├── holds/holds.service.ts          – the hold, confirm and cancel transactions: lock order and business errors, no SQL
+│   │   ├── holds/holds.repository.ts       – SQL for holds, bookings and a hold's seats; due holds, release job inserts, idempotency keys
 │   │   ├── holds/holds.schemas.ts          – zod schema for the hold body
-│   │   ├── holds/release-hold-seats.ts     – THE one function that releases a hold's seats (used by cancel and by expiry)
+│   │   ├── holds/holds.responses.ts        – holdCreatedBody(), holdConfirmedBody(): the 201 and 200 bodies (like a Laravel API Resource)
+│   │   ├── holds/release-hold-seats.ts     – THE one function that releases a hold's seats, inside the caller's transaction (cancel and expiry)
 │   │   ├── holds/hold-rate-limiter.ts      – R8: Lua sliding window in Redis
-│   │   ├── holds/idempotency.ts            – R9: hashRequest(), claimKey(), saveResponse()
+│   │   ├── holds/idempotency.ts            – R9: hashRequest() (the key's SQL is in holds.repository.ts)
 │   │   ├── waitlist/waitlist.controller.ts – POST /events/:eventId/waitlist, DELETE /waitlist/:entryId
-│   │   ├── waitlist/waitlist.service.ts    – join (insert + position) and leave
+│   │   ├── waitlist/waitlist.service.ts    – join and leave: checks and business errors
+│   │   ├── waitlist/waitlist.repository.ts – SQL for waitlist entries and for working through a release job
 │   │   ├── waitlist/waitlist.schemas.ts    – zod schema for { section, count }
-│   │   ├── me/me.controller.ts             – GET /me
-│   │   ├── me/me.service.ts                – active hold, bookings, waitlist entries with positions
-│   │   ├── worker/worker.module.ts         – providers of the worker process
+│   │   ├── me/me.controller.ts             – GET /me; writes the body
+│   │   ├── me/me.service.ts                – calls the repository with the pool
+│   │   ├── me/me.repository.ts             – active hold, bookings, waitlist entries with positions, server time
+│   │   ├── worker/worker.module.ts         – providers of the worker process: the loops and the repositories they use
 │   │   ├── worker/expiry.loop.ts           – loop: expireOneHold() until none is due, then sleep 500 ms
-│   │   ├── worker/expire-one-hold.ts       – one expiry = one transaction (plain function; T2 calls it too)
+│   │   ├── worker/expire-one-hold.ts       – one expiry = one transaction, SQL through HoldsRepository (plain function; T2 calls it too)
 │   │   ├── worker/waitlist.loop.ts         – loop: processOneRelease() until none is pending, then sleep 500 ms
-│   │   ├── worker/process-one-release.ts   – one release job = one transaction: offers in join order, the rest back on sale
+│   │   ├── worker/process-one-release.ts   – one release job = one transaction, SQL through Waitlist/HoldsRepository: offers in join order, the rest back on sale
 │   │   ├── worker/pick-offer-seats.ts      – pure function: adjacent seats in one row if possible, else any
 │   │   ├── worker/pick-offer-seats.spec.ts – unit tests for it
 │   │   ├── worker/fault-injection.ts       – crash on purpose when a test asks (only with FAULT_INJECTION=on)
@@ -213,7 +223,24 @@ Your proposal holds up. These are the changes and additions:
             └── venue-3d.ts                 – (Part 12) seat (section,row,number) → 3D position
 ```
 
-**Module pattern (API):** each feature folder has a `*.module.ts` that lists its controller and service and imports `DatabaseModule` (and `RedisModule` if needed). No `@Global()` modules, no shared catch-all module, no repository layer: the SQL sits in the service method that uses it.
+### Layers (decided before Part 2)
+
+The API is split like a Laravel app: controller → service → repository.
+
+| Layer | Its job | Never |
+|-------|---------|-------|
+| **Controller** (`*.controller.ts`) | HTTP only: the guard, reading headers (`X-User-Id`, `Idempotency-Key`), zod validation (400), the rate-limit check, status codes, writing the response body | SQL, transactions, business decisions |
+| **Service** (`*.service.ts`) | Business rules and the transaction: `pool.connect()`, `BEGIN` / `COMMIT` / `ROLLBACK` (and `SAVEPOINT` in Part 8), the lock order (the order in which it calls repository methods), and deciding every business error: EVENT_NOT_FOUND, SEAT_UNAVAILABLE, a 23505 on `holds_one_active_per_user` → ACTIVE_HOLD_EXISTS, a row count that doesn't match → throw | SQL text, `req` / `res` |
+| **Repository** (`*.repository.ts`) | SQL only, one method per statement. Its first parameter is `db: Queryable`, the client the service gives it. It runs its query and returns typed rows, or the row count when the service has to check it. | open or end a transaction, throw an `ApiError`, call another repository |
+
+- **One repository per feature folder:** `events.repository.ts`, `holds.repository.ts`, `waitlist.repository.ts`, `me.repository.ts`. It holds the SQL its feature runs, whatever tables that touches. For example, `holds.repository.ts` locks and updates seats.
+- **Where `db` comes from.** Inside a transaction, the service passes its `client`. For a read that is a single statement (event, seat map, /me), it passes the pool itself. `Queryable` (`database/queryable.ts`) is a small interface with only `query(text, values)`, which both match.
+- **Database errors pass through.** A repository doesn't catch them. The service catches a 23505 and uses `pg-errors.ts` to decide which API error it is.
+- **Workers act like services.** `expireOneHold` and `processOneRelease` own their transaction and use the same repositories as the API. They stay plain exported functions: the loop passes them the pool and the repositories, and T2 calls the exact same code with `new HoldsRepository()`.
+- **`releaseHoldSeats()` is the one service-layer step without its own transaction.** Cancel and expiry both run it inside their transaction and pass it their client. It never runs BEGIN or COMMIT.
+- **Response bodies are written in the controller,** in place. One exception: the bodies of hold and confirm come from `holds/holds.responses.ts`, like a Laravel API Resource. The controller uses them from Part 3. From Part 8 the service calls them, because the idempotency row must store the exact body before COMMIT.
+- **Modules.** Repositories have no constructor dependencies: the client comes with each call. So a module lists every repository it uses in its own `providers`, including another feature's (HoldsModule lists `EventsRepository` to check that the event exists). Feature modules never import each other. Each one imports `DatabaseModule` (and `RedisModule` if needed). No `@Global()` modules, no shared catch-all module.
+- **Outside the layers:** `HealthController` runs `SELECT 1` and `PING` itself, because it checks the connections, not data. `db/venue.ts` and `db/seed.ts` are scripts. Tests and the load script use SQL directly for setup and checks. The rate limiter talks to Redis, not SQL; the controller calls it first, like Laravel's `throttle` middleware.
 
 ### Docker Compose services
 
@@ -383,15 +410,16 @@ CREATE INDEX idempotency_keys_by_age ON idempotency_keys (created_at);
 
 ### Two rules used everywhere
 
-**Lock order.** Lock the hold row first (if any), then seat rows, always in `seat_id` order (`… ORDER BY seat_id FOR UPDATE`). When every transaction takes locks in the same order, two transactions can't wait for each other in a circle, so there are no deadlocks. We don't add automatic retries. If a deadlock ever happens, it shows up as a 500 INTERNAL_ERROR in the load script's error table, and we investigate it instead of hiding it.
+**Lock order.** Lock the hold row first (if any), then seat rows, always in `seat_id` order (`… ORDER BY seat_id FOR UPDATE`). When every transaction takes locks in the same order, two transactions can't wait for each other in a circle, so there are no deadlocks. The service (or worker) owns this order: it is the order in which it calls repository methods. We don't add automatic retries. If a deadlock ever happens, it shows up as a 500 INTERNAL_ERROR in the load script's error table, and we investigate it instead of hiding it.
 
-**Transactions are written out** in each place that needs one (hold, confirm, cancel, expire one hold, process one release). There is no helper, so each file shows exactly what runs:
+**Transactions are written out** in each service method and worker function that needs one (hold, confirm, cancel, expire one hold, process one release). There is no helper, so each file shows exactly what runs. Every statement is a repository call that gets the same `client`:
 
 ```ts
 const client = await this.pool.connect();
 try {
   await client.query('BEGIN');
-  // ... statements ...
+  const seats = await this.holdsRepository.lockSeats(client, eventId, seatIds);
+  // ... business checks, then more repository calls with the same client ...
   await client.query('COMMIT');
   return result;
 } catch (error) {
@@ -402,106 +430,148 @@ try {
 }
 ```
 
+A repository method is one statement and nothing else:
+
+```ts
+// holds.repository.ts
+async lockSeats(db: Queryable, eventId: string, seatIds: string[]) {
+  const result = await db.query<{
+    seat_id: string; hold_id: string | null; booking_id: string | null; release_id: string | null;
+  }>(
+    `SELECT seat_id, hold_id, booking_id, release_id
+     FROM seats WHERE event_id = $1 AND seat_id = ANY($2::text[])
+     ORDER BY seat_id FOR UPDATE`,
+    [eventId, seatIds],
+  );
+  return result.rows;
+}
+```
+
+In the flows below, each SQL statement is labeled with the repository method that runs it, and each decision is marked `service:`.
+
 ### POST /events/:eventId/holds (Part 3; rate limit in Part 5, idempotency in Part 8)
 
 The controller, step by step:
 1. `UserIdGuard` (on the controller class) has already checked X-User-Id.
 2. `await this.rateLimiter.check(userId)`: throws 429 (Part 5).
 3. `createHoldBody.safeParse(body)`: `seatIds` is an array of 1–6 strings with no duplicates. Otherwise throws 400.
-4. `holds.createHold(...)`, then `res.status(result.status)` and return the body.
+4. `this.holdsService.createHold(eventId, userId, seatIds)`, then 201 with the body from `holdCreatedBody(hold)`. (From Part 8 the service returns `{ status, body, replayed }` and the controller sends those.)
 
 The service, in one transaction:
 ```sql
-SELECT 1 FROM events WHERE id = $1;                                   -- none → 404 EVENT_NOT_FOUND
+-- eventsRepository.eventExists(client, eventId)
+SELECT 1 FROM events WHERE id = $1;                                   -- service: none → 404 EVENT_NOT_FOUND
 
+-- holdsRepository.lockSeats(client, eventId, seatIds)
 SELECT seat_id, hold_id, booking_id, release_id                       -- lock in fixed order, read state
 FROM seats WHERE event_id = $1 AND seat_id = ANY($2::text[])
 ORDER BY seat_id FOR UPDATE;
--- requested ids not found                → 400 INVALID_REQUEST "Unknown seat ids: Z-1-1"
--- any found seat with an owner column set → 409 SEAT_UNAVAILABLE, error.unavailable = those ids (request order)
+-- service: requested ids not found                → 400 INVALID_REQUEST "Unknown seat ids: Z-1-1"
+-- service: any found seat with an owner column set → 409 SEAT_UNAVAILABLE, error.unavailable = those ids (request order)
 
+-- holdsRepository.insertHold(client, { eventId, userId, seatIds })
 INSERT INTO holds (event_id, user_id, seat_ids) VALUES ($1, $2, $3)
-RETURNING id, expires_at;                                             -- 23505 holds_one_active_per_user → 409 ACTIVE_HOLD_EXISTS
+RETURNING id, expires_at;                                             -- service: 23505 holds_one_active_per_user → 409 ACTIVE_HOLD_EXISTS
 
+-- holdsRepository.assignSeatsToHold(client, eventId, seatIds, holdId) → row count
 UPDATE seats SET hold_id = $4
 WHERE event_id = $1 AND seat_id = ANY($2::text[])
-  AND hold_id IS NULL AND booking_id IS NULL AND release_id IS NULL;  -- rowCount must equal seatIds.length, else throw
+  AND hold_id IS NULL AND booking_id IS NULL AND release_id IS NULL;  -- service: count must equal seatIds.length, else throw
 ```
-Response 201: `{ holdId, seatIds, status: 'active', expiresAt: expires_at.toISOString() }`.
+Response 201 (`holdCreatedBody`): `{ holdId, seatIds, status: 'active', expiresAt: expires_at.toISOString() }`.
 
 Seats are locked *before* the hold is inserted. The waitlist worker uses the same order (seats, then insert hold), so a user's own hold request and an offer for that same user can't deadlock.
 
 ### POST /holds/:holdId/confirm (Part 3)
 
 ```sql
+-- holdsRepository.confirmActiveHold(client, holdId, userId)
 UPDATE holds SET status = 'confirmed', ended_at = now()
 WHERE id = $1 AND user_id = $2 AND status = 'active' AND expires_at > clock_timestamp()
 RETURNING event_id, seat_ids;
--- no row → SELECT status, expires_at <= clock_timestamp() AS past_expiry FROM holds WHERE id = $1 AND user_id = $2
---   no row                                   → 404 HOLD_NOT_FOUND (also when it is someone else's hold)
---   'expired', or 'active' and past_expiry   → 409 HOLD_EXPIRED
---   'confirmed' or 'cancelled'               → 409 HOLD_NOT_ACTIVE
+-- no row → holdsRepository.findHoldState(client, holdId, userId):
+--   SELECT status, expires_at <= clock_timestamp() AS past_expiry FROM holds WHERE id = $1 AND user_id = $2
+--   service: no row                                   → 404 HOLD_NOT_FOUND (also when it is someone else's hold)
+--   service: 'expired', or 'active' and past_expiry   → 409 HOLD_EXPIRED
+--   service: 'confirmed' or 'cancelled'               → 409 HOLD_NOT_ACTIVE
+-- holdsRepository.insertBooking(client, { eventId, userId, holdId, seatIds })
 INSERT INTO bookings (event_id, user_id, hold_id, seat_ids) VALUES (...) RETURNING id;
+-- holdsRepository.lockSeatsOfHold(client, holdId)
 SELECT seat_id FROM seats WHERE hold_id = $1 ORDER BY seat_id FOR UPDATE;   -- lock order rule
-UPDATE seats SET booking_id = $bookingId, hold_id = NULL WHERE hold_id = $1; -- rowCount must equal seat_ids length
+-- holdsRepository.moveSeatsToBooking(client, holdId, bookingId) → row count
+UPDATE seats SET booking_id = $bookingId, hold_id = NULL WHERE hold_id = $1; -- service: count must equal seat_ids length
 ```
-Response 200: `{ bookingId, seatIds }`. A holdId that is not a UUID gets 404 HOLD_NOT_FOUND before any SQL runs.
+Response 200 (`holdConfirmedBody`): `{ bookingId, seatIds }`. A holdId that is not a UUID gets 404 HOLD_NOT_FOUND from the service (`is-uuid.ts`) before any SQL runs.
 
 ### DELETE /holds/:holdId (Part 3)
 
 ```sql
+-- holdsRepository.cancelActiveHold(client, holdId, userId)
 UPDATE holds SET status = 'cancelled', ended_at = now()
 WHERE id = $1 AND user_id = $2 AND status = 'active' AND expires_at > clock_timestamp()
-RETURNING id;                       -- no row → 404 HOLD_NOT_FOUND or 409 HOLD_NOT_ACTIVE (same lookup as confirm)
--- then releaseHoldSeats(client, holdId, 'cancelled')
+RETURNING id;                       -- no row → findHoldState, service: 404 HOLD_NOT_FOUND or 409 HOLD_NOT_ACTIVE (same as confirm)
+-- then releaseHoldSeats(client, this.holdsRepository, holdId, 'cancelled')
 ```
 Response 204.
 
-### releaseHoldSeats(client, holdId, reason): the only place seats are released
+### releaseHoldSeats(client, holdsRepository, holdId, reason): the only place seats are released
+
+It lives in `holds/release-hold-seats.ts` and runs inside its caller's transaction, with the caller's client. It never runs BEGIN or COMMIT.
 
 Part 3 version (frees the seats):
 ```sql
+-- holdsRepository.lockSeatsOfHold(client, holdId)
 SELECT seat_id FROM seats WHERE hold_id = $1 ORDER BY seat_id FOR UPDATE;
+-- holdsRepository.freeSeatsOfHold(client, holdId)
 UPDATE seats SET hold_id = NULL WHERE hold_id = $1;
 ```
 Part 6 version (parks the seats for the waitlist and creates one job per section):
 ```sql
+-- holdsRepository.lockSeatsOfHold(client, holdId), now also returning event_id and section
 SELECT event_id, section, seat_id FROM seats WHERE hold_id = $1 ORDER BY seat_id FOR UPDATE;
--- for each distinct section:
+-- for each distinct section (releaseHoldSeats groups the rows):
+-- holdsRepository.insertSeatRelease(client, { eventId, section, holdId, reason })
 INSERT INTO seat_releases (event_id, section, hold_id, reason) VALUES ($1, $2, $3, $4) RETURNING id;
+-- holdsRepository.parkSeatsOfHold(client, holdId, section, releaseId)
 UPDATE seats SET hold_id = NULL, release_id = $releaseId WHERE hold_id = $3 AND section = $2;
 ```
 Because cancel and expiry both call this function, Part 6 changes both behaviors in one place.
 
-### expireOneHold(pool): one expiry, one transaction (Part 4; Part 7 adds `redis, workerName` for the crash point)
+### expireOneHold(pool, holdsRepository): one expiry, one transaction (Part 4; Part 7 adds `redis, workerName` for the crash point)
 
 ```sql
+-- holdsRepository.lockOneDueHold(client)
 SELECT id FROM holds
 WHERE status = 'active' AND expires_at <= clock_timestamp()
 ORDER BY expires_at LIMIT 1
 FOR UPDATE SKIP LOCKED;            -- a row locked by a confirm or by the other worker is skipped, not waited for
 -- none → COMMIT, return false
+-- holdsRepository.markHoldExpired(client, holdId)
 UPDATE holds SET status = 'expired', ended_at = now() WHERE id = $1 AND status = 'active';
--- releaseHoldSeats(client, id, 'expired')
+-- releaseHoldSeats(client, holdsRepository, id, 'expired')
 ```
 The expiry loop calls it until it returns false, then sleeps 500 ms. Expired seats are released within about one second of `expires_at`.
 
-### processOneRelease(pool, redis, workerName): one release job, one transaction (Part 6)
+### processOneRelease(pool, holdsRepository, waitlistRepository, redis, workerName): one release job, one transaction (Part 6)
 
 ```sql
+-- waitlistRepository.claimPendingRelease(client)
 SELECT id, event_id, section FROM seat_releases
 WHERE processed_at IS NULL
 ORDER BY attempts, id LIMIT 1
 FOR UPDATE SKIP LOCKED;                                  -- none → COMMIT, return false
 
+-- waitlistRepository.lockSection(client, eventId, section)
 SELECT pg_advisory_xact_lock(hashtext($eventId || '/' || $section));   -- one allocation per section at a time
 
+-- waitlistRepository.lockCandidateSeats(client, eventId, section, releaseId)
 SELECT seat_id, row_no, seat_no FROM seats               -- candidates: free seats + the seats this job parked
 WHERE event_id = $1 AND section = $2
   AND hold_id IS NULL AND booking_id IS NULL
   AND (release_id IS NULL OR release_id = $releaseId)
 ORDER BY seat_id FOR UPDATE;
 
+-- waitlistRepository.lockWaitingEntries(client, eventId, section)
 SELECT w.id, w.user_id, w.seat_count FROM waitlist_entries w
 WHERE w.event_id = $1 AND w.section = $2 AND w.status = 'waiting'
   AND NOT EXISTS (SELECT 1 FROM holds h
@@ -509,21 +579,23 @@ WHERE w.event_id = $1 AND w.section = $2 AND w.status = 'waiting'
 ORDER BY w.seq
 FOR UPDATE OF w;
 ```
-Then in TypeScript, for each entry in that order:
+Then in TypeScript (the worker's own logic), for each entry in that order:
 - If `seat_count > candidates.length`, skip it.
 - `seats = pickOfferSeats(candidates, seat_count)`
-- `INSERT INTO holds (event_id, user_id, seat_ids, from_waitlist_entry_id) … RETURNING id`, then `crashIfRequested(...)` (Part 7, the T3 crash point).
-- `UPDATE seats SET hold_id = $offer, release_id = NULL WHERE event_id = $1 AND seat_id = ANY($seats)`. The row count must equal `seat_count`.
-- `UPDATE waitlist_entries SET status = 'offered', updated_at = now() WHERE id = $e AND status = 'waiting'`. Must touch 1 row.
+- `holdsRepository.insertHold(client, { eventId, userId, seatIds: seats, fromWaitlistEntryId })`: `INSERT INTO holds (event_id, user_id, seat_ids, from_waitlist_entry_id) … RETURNING id`. Then `crashIfRequested(...)` (Part 7, the T3 crash point).
+- `waitlistRepository.assignSeatsToOffer(client, eventId, seats, offerId)`: `UPDATE seats SET hold_id = $offer, release_id = NULL WHERE event_id = $1 AND seat_id = ANY($seats)`. The worker checks that the row count equals `seat_count`.
+- `waitlistRepository.markEntryOffered(client, entryId)`: `UPDATE waitlist_entries SET status = 'offered', updated_at = now() WHERE id = $e AND status = 'waiting'`. The worker checks that it touched 1 row.
 - Remove those seats from `candidates`.
 
 Finally:
 ```sql
+-- waitlistRepository.unparkLeftoverSeats(client, releaseId)
 UPDATE seats SET release_id = NULL WHERE release_id = $releaseId;      -- leftovers go back on sale
+-- waitlistRepository.markReleaseProcessed(client, releaseId, offersMade)
 UPDATE seat_releases SET processed_at = now(), offers_made = $n WHERE id = $releaseId;
 COMMIT;
 ```
-On a caught error: ROLLBACK, then `UPDATE seat_releases SET attempts = attempts + 1, last_error = $msg WHERE id = $1` as its own statement. A failing job then moves behind fresh ones instead of blocking them.
+On a caught error: ROLLBACK, then `waitlistRepository.recordReleaseFailure(pool, releaseId, message)` runs `UPDATE seat_releases SET attempts = attempts + 1, last_error = $msg WHERE id = $1` as its own statement, with the pool, outside the rolled-back transaction. A failing job then moves behind fresh ones instead of blocking them.
 
 **pickOfferSeats(candidates, count)** is a pure function. Go through rows from the front (row 1). In each row, look for `count` consecutive seat numbers among the candidates and return the first run found. If no row has one, return the first `count` candidates by (row, seat number).
 
@@ -548,23 +620,25 @@ Redis runs the whole script without interleaving another command, so 15 requests
 
 ```sql
 BEGIN;
+-- holdsRepository.claimIdempotencyKey(client, userId, key, requestHash) → true when a row comes back
 INSERT INTO idempotency_keys (user_id, idempotency_key, request_hash) VALUES ($1, $2, $3)
 ON CONFLICT (user_id, idempotency_key) DO UPDATE
   SET request_hash = EXCLUDED.request_hash, response_status = NULL, response_body = NULL, created_at = now()
   WHERE idempotency_keys.created_at < now() - interval '24 hours'      -- an old key counts as new
 RETURNING user_id;
 ```
-- **No row returned**: the key was used within 24 h. If that first request was still running, this INSERT waited for it to finish. Read the stored row and ROLLBACK. A different `request_hash` → 422 IDEMPOTENCY_KEY_REUSED. Otherwise return the stored status and body, plus the header `Idempotent-Replayed: true`.
-- **Row returned**: we own the key. `SAVEPOINT before_work`, then run the normal hold/confirm statements.
-  - If they throw an `ApiError` (409 etc.): `ROLLBACK TO SAVEPOINT before_work`. That undoes the seat changes but keeps the key row, and the error becomes the response.
-  - `UPDATE idempotency_keys SET response_status = $s, response_body = $b`, then COMMIT.
+- **No row returned**: the key was used within 24 h. If that first request was still running, this INSERT waited for it to finish. `holdsRepository.findIdempotencyKey(client, userId, key)` reads the stored row, then the service runs ROLLBACK. Service: a different `request_hash` → 422 IDEMPOTENCY_KEY_REUSED. Otherwise return the stored status and body with `replayed: true`, and the controller adds the header `Idempotent-Replayed: true`.
+- **Row returned**: we own the key. The service runs `SAVEPOINT before_work` itself (transaction control stays in the service), then the normal hold/confirm steps.
+  - If they throw an `ApiError` (409 etc.): `ROLLBACK TO SAVEPOINT before_work`. That undoes the seat changes but keeps the key row, and the error becomes the response (`errorBody()`). A success becomes the response through `holds.responses.ts`.
+  - `holdsRepository.saveIdempotencyResponse(client, userId, key, status, body)`: `UPDATE idempotency_keys SET response_status = $s, response_body = $b`. Then COMMIT.
   - Unexpected errors (5xx) roll back everything, key included, so the client can retry.
 
-`request_hash = sha256(JSON.stringify({ method, path, body }))`. The controller builds `path` explicitly, for example `` `/events/${eventId}/holds` ``.
+`request_hash = sha256(JSON.stringify({ method, path, body }))`, computed by `hashRequest()` in `holds/idempotency.ts`. The controller builds `path` explicitly, for example `` `/events/${eventId}/holds` ``.
 
 ### Seat status for GET /events/:eventId/seats
 
 ```sql
+-- eventsRepository.listSeatsWithStatus(db, eventId, userId), called by the service with the pool
 SELECT s.seat_id, s.section, s.row_no, s.seat_no,
   CASE
     WHEN s.booking_id IS NOT NULL                     THEN 'booked'
@@ -576,9 +650,11 @@ FROM seats s LEFT JOIN holds h ON h.id = s.hold_id
 WHERE s.event_id = $1
 ORDER BY s.section, s.row_no, s.seat_no;
 ```
-The service maps each row to `{ seatId, section, row, number, status }`, written out in place.
+The service checks that the event exists (`eventExists`, else 404 EVENT_NOT_FOUND) and returns the rows. The controller maps each row to `{ seatId, section, row, number, status }`, written out in place.
 
 ### GET /me
+
+`me.service` calls `me.repository.ts` with the pool (separate reads, no transaction): `findActiveHold`, `listBookings`, `listWaitlistEntries` (Part 6) and `serverTime`. The controller writes the body:
 
 - `activeHold`: `SELECT … FROM holds WHERE user_id = $1 AND status = 'active' AND expires_at > clock_timestamp() ORDER BY created_at DESC LIMIT 1` → `{ holdId, eventId, seatIds, expiresAt, fromWaitlist: from_waitlist_entry_id IS NOT NULL }` or `null`
 - `bookings`: `[{ bookingId, eventId, seatIds, createdAt }]`
@@ -631,7 +707,7 @@ Fresh event. Build 200 requests for `C-5-5` from users `t1-…-0..199` and send 
 For each run:
 1. A user holds one seat (via the API).
 2. "Make the hold reach its expiry": `UPDATE holds SET expires_at = clock_timestamp() + <random 0–20 ms>`.
-3. At once: (a) POST confirm through nginx, and (b) call `expireOneHold(pool)` imported from `src/worker/expire-one-hold.ts` again and again for 100 ms. From Part 7 on, the call is `expireOneHold(pool, redis, 't2-test')`. The two real workers are running too.
+3. At once: (a) POST confirm through nginx, and (b) call `expireOneHold(pool, new HoldsRepository())` imported from `src/worker/expire-one-hold.ts` again and again for 100 ms. From Part 7 on, the call is `expireOneHold(pool, holdsRepository, redis, 't2-test')`. The two real workers are running too.
 4. Wait (≤ 3 s) until the hold is no longer `active`, then assert exactly one consistent outcome:
    - **confirm won**: 200, hold `confirmed`, one booking with the seat, `seat.booking_id` = that booking
    - **expiry won**: 409 HOLD_EXPIRED, hold `expired`, no booking, seat has `hold_id` and `booking_id` both null (from Part 6, also exactly one `seat_releases` row for the hold)
@@ -718,17 +794,22 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 **Goal:** every request follows the same rules. A missing or bad X-User-Id gets an error in TASK's format. Errors always look like `{ "error": { "code", "message" } }`. The browser page will be allowed to call the API. The two read endpoints work.
 
 **Files**
-- Create: `api/src/common/api-error.ts`, `api-error.filter.ts`, `user-id.guard.ts`; `api/src/events/{events.module,events.controller,events.service}.ts`; `api/test/read-endpoints.int-spec.ts`
-- Change: `api/src/main.ts` (`app.useGlobalFilters(new ApiErrorFilter())`, `app.enableCors(...)`), `api/src/app.module.ts`
+- Create: `api/src/common/api-error.ts`, `api-error.filter.ts`, `user-id.guard.ts`; `api/src/database/queryable.ts`; `api/src/events/{events.module,events.controller,events.service,events.repository}.ts`; `api/test/read-endpoints.int-spec.ts`
+- Change: `api/src/main.ts` (`app.useGlobalFilters(new ApiErrorFilter())`, `app.enableCors(...)`), `api/src/app.module.ts`, `api/AGENTS.md` (Layout: the three layers from "Layers", so later sessions follow them)
 
 **Details**
+- This is the first part with the three layers (see "Layers"). `EventsModule` lists `EventsController`, `EventsService` and `EventsRepository`.
 - `ApiErrorFilter` (`@Catch()`):
   - `ApiError` → its status, body and headers.
   - Nest's `HttpException` → mapped by status: 400 → INVALID_REQUEST, 404 → NOT_FOUND, others → a code from the status.
   - Anything else → log it, answer 500 INTERNAL_ERROR.
 - `UserIdGuard` sits on each controller class with `@UseGuards(UserIdGuard)`, visible in every file. `HealthController` simply doesn't have it.
-- `GET /events/:eventId` → `{ id, name, startsAt, timezone, sections }`. `sections` comes from `SELECT array_agg(DISTINCT section ORDER BY section) FROM seats WHERE event_id = $1`.
-- `GET /events/:eventId/seats` → the status query above. Until Part 3 it is just `'free'`, because the owner columns don't exist yet.
+- `GET /events/:eventId` → `{ id, name, startsAt, timezone, sections }`.
+  - Service: `eventsRepository.findEvent(this.pool, eventId)`; null → 404 EVENT_NOT_FOUND. Then `listSections(this.pool, eventId)`: `SELECT array_agg(DISTINCT section ORDER BY section) FROM seats WHERE event_id = $1`.
+  - Controller: writes the body from the row and the sections.
+- `GET /events/:eventId/seats` → the status query above (`listSeatsWithStatus`), after `eventExists` (404 if not). Until Part 3 it is just `'free'`, because the owner columns don't exist yet. The controller maps the rows.
+
+**Verify:** both the `Pool` and a `PoolClient` are accepted where a `Queryable` is expected (`npm run build` passes with a repository method called both ways).
 
 **Migration:** none
 
@@ -754,10 +835,13 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 **Goal:** R1–R6 through the API. Holds are all or nothing, one active hold per user, confirm makes a booking, cancel releases the seats. `/me` shows the active hold and bookings. T1 proves R1 under 200 simultaneous requests.
 
 **Files**
-- Create: `api/src/holds/{holds.module,holds.controller,holds.service,holds.schemas,release-hold-seats}.ts`, `api/src/database/pg-errors.ts`, `api/src/common/is-uuid.ts`, `api/src/me/{me.module,me.controller,me.service}.ts`, `api/test/support/{test-event,invariants}.ts`, `api/test/holds.int-spec.ts`, `api/test/t1-same-seat.int-spec.ts`
-- Change: `events.service.ts` (real seat status), `app.module.ts`
+- Create: `api/src/holds/{holds.module,holds.controller,holds.service,holds.repository,holds.schemas,holds.responses,release-hold-seats}.ts`, `api/src/database/pg-errors.ts`, `api/src/common/is-uuid.ts`, `api/src/me/{me.module,me.controller,me.service,me.repository}.ts`, `api/test/support/{test-event,invariants}.ts`, `api/test/holds.int-spec.ts`, `api/test/t1-same-seat.int-spec.ts`
+- Change: `events.repository.ts` (real seat status in `listSeatsWithStatus`), `app.module.ts`
 
-**Details:** the flows "POST holds", "confirm", "DELETE", "releaseHoldSeats (Part 3 version)" and "GET /me" (without waitlist) above. In this part, business errors are thrown as `ApiError` and formatted by the filter (Part 8 changes that for hold and confirm only). The controller uses `@HttpCode(201)` for create, `@HttpCode(200)` for confirm (a POST that creates a booking but answers 200 per TASK) and `@HttpCode(204)` for cancel.
+**Details:** the flows "POST holds", "confirm", "DELETE", "releaseHoldSeats (Part 3 version)" and "GET /me" (without waitlist) above, split by layer as labeled there.
+- Controller: zod validation, `@HttpCode(201)` for create, `@HttpCode(200)` for confirm (a POST that creates a booking but answers 200 per TASK) and `@HttpCode(204)` for cancel. The 201 and 200 bodies come from `holds.responses.ts`.
+- Service: the three transactions, the lock order and every business error. In this part, business errors are thrown as `ApiError` and formatted by the filter (Part 8 changes that for hold and confirm only). The non-UUID check (`is-uuid.ts`) runs before the transaction opens.
+- Repositories: `holds.repository.ts` and `me.repository.ts` hold all the SQL. `HoldsModule` lists `HoldsRepository` and `EventsRepository` (for `eventExists`) in its providers.
 
 **Migration:** 2 (holds, bookings, seats.hold_id / booking_id)
 
@@ -791,15 +875,16 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 
 **Files**
 - Create: `api/src/worker.ts`, `api/src/worker/{worker.module,expiry.loop,expire-one-hold}.ts`, `api/test/expiry.int-spec.ts`, `api/test/t2-confirm-vs-expiry.int-spec.ts`
-- Change: `docker-compose.yml` (worker-1, worker-2, `restart: unless-stopped`), `api/package.json` (`start:worker`), `config.ts` (`WORKER_NAME`)
+- Change: `holds/holds.repository.ts` (`lockOneDueHold`, `markHoldExpired`), `docker-compose.yml` (worker-1, worker-2, `restart: unless-stopped`), `api/package.json` (`start:worker`), `config.ts` (`WORKER_NAME`)
 
 **Details**
 - `worker.ts`: `NestFactory.createApplicationContext(WorkerModule)` (no HTTP server), then `app.enableShutdownHooks()`.
-- `ExpiryLoop`:
+- `WorkerModule` imports `DatabaseModule` and lists `HoldsRepository` and `ExpiryLoop` in its providers. It doesn't import `HoldsModule`: the worker needs the repository, not the controller or service.
+- `ExpiryLoop` (gets `PG_POOL` and `HoldsRepository` injected):
   - `onApplicationBootstrap()` starts the loop **without awaiting it** (awaiting would block startup forever).
-  - The loop runs `while (running) { while (await expireOneHold(pool)) {} ; await sleep(500) }` and logs errors without stopping.
+  - The loop runs `while (running) { while (await expireOneHold(this.pool, this.holdsRepository)) {} ; await sleep(500) }` and logs errors without stopping.
   - `beforeApplicationShutdown()` sets `running = false` and waits for the current round. `DatabaseModule` ends the pool afterwards, in `onApplicationShutdown`.
-- `expireOneHold` is a **plain exported function** that takes the pool. The loop calls it, and T2 can call the exact same code.
+- `expireOneHold(pool, holdsRepository)` is a **plain exported function**. Like a service, it owns its transaction. It runs every statement through the repository, and the seats through `releaseHoldSeats()`. The loop calls it, and T2 can call the exact same code with `new HoldsRepository()`.
 
 **Migration:** none
 
@@ -842,25 +927,27 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 **Goal:** R7. Released seats go first to waitlisted users in join order, each seat to one entry and each entry at most one offer, otherwise back on sale. Users can join and leave the waitlist and see their position.
 
 **Files**
-- Create: `api/src/waitlist/{waitlist.module,waitlist.controller,waitlist.service,waitlist.schemas}.ts`, `api/src/worker/{waitlist.loop,process-one-release,pick-offer-seats,pick-offer-seats.spec}.ts`, `api/test/waitlist.int-spec.ts`
+- Create: `api/src/waitlist/{waitlist.module,waitlist.controller,waitlist.service,waitlist.repository,waitlist.schemas}.ts`, `api/src/worker/{waitlist.loop,process-one-release,pick-offer-seats,pick-offer-seats.spec}.ts`, `api/test/waitlist.int-spec.ts`
 - Change:
+  - `holds/holds.repository.ts`: `lockSeats` reads `release_id` and `assignSeatsToHold` requires it null; `insertHold` takes an optional `fromWaitlistEntryId`; `lockSeatsOfHold` also returns `event_id` and `section`; `insertSeatRelease` and `parkSeatsOfHold` replace `freeSeatsOfHold`
+  - `holds/holds.service.ts`: the free check includes `release_id`
   - `holds/release-hold-seats.ts`: park the seats and create one release job per section (the Part 6 version above)
-  - `holds/holds.service.ts`: the free check includes `release_id IS NULL`
-  - `events.service.ts`: a parked seat shows as `held`
-  - `me.service.ts`: the waitlist list, and `fromWaitlist` on the active hold
-  - `worker/worker.module.ts`, `app.module.ts`
+  - `events.repository.ts`: a parked seat shows as `held`
+  - `me.repository.ts`: `listWaitlistEntries`, and `from_waitlist_entry_id` on the active hold; `me.controller.ts`: `waitlist` and `fromWaitlist` in the body
+  - `worker/worker.module.ts` (also lists `WaitlistRepository` and `WaitlistLoop`), `app.module.ts`
   - `t2-confirm-vs-expiry.int-spec.ts`: also check exactly one `seat_releases` row when expiry wins
 
 **Details**
 - `POST /events/:eventId/waitlist`:
-  - zod checks `section` (string) and `count` (integer 1–6). Unknown event → 404. A section not in the event → 400.
-  - `INSERT … RETURNING id, seq`. A 23505 violation on `waitlist_one_waiting_per_user_section` → 409 ALREADY_ON_WAITLIST.
-  - `position` = count of waiting entries in that section with `seq <=` this one.
-  - Response 201 `{ entryId, section, count, status: 'waiting', position }`.
-- `DELETE /waitlist/:entryId`: `UPDATE … SET status = 'cancelled' WHERE id = $1 AND user_id = $2 AND status = 'waiting'`.
-  - No row: if the entry doesn't exist for this user → 404 WAITLIST_ENTRY_NOT_FOUND; otherwise 204 with no change.
+  - Controller: zod checks `section` (string) and `count` (integer 1–6).
+  - Service: `eventsRepository.eventExists` → unknown event is 404. `eventsRepository.listSections` → a section not in the event is 400. `WaitlistModule` lists `EventsRepository` for this.
+  - `waitlistRepository.insertEntry`: `INSERT … RETURNING id, seq`. Service: a 23505 violation on `waitlist_one_waiting_per_user_section` → 409 ALREADY_ON_WAITLIST.
+  - `waitlistRepository.positionOf`: count of waiting entries in that section with `seq <=` this one.
+  - Controller: response 201 `{ entryId, section, count, status: 'waiting', position }`.
+- `DELETE /waitlist/:entryId`: the service checks the UUID (else 404), then `waitlistRepository.cancelWaitingEntry`: `UPDATE … SET status = 'cancelled' WHERE id = $1 AND user_id = $2 AND status = 'waiting'`.
+  - No row: `waitlistRepository.findEntry`. Service: the entry doesn't exist for this user → 404 WAITLIST_ENTRY_NOT_FOUND; otherwise 204 with no change.
   - Otherwise 204.
-- The waitlist worker: the `processOneRelease` flow above. `WaitlistLoop` is shaped like `ExpiryLoop`.
+- The waitlist worker: the `processOneRelease` flow above, with every statement in `waitlist.repository.ts` except the offer hold's insert (`holdsRepository.insertHold`). `WaitlistLoop` is shaped like `ExpiryLoop` and gets the pool, both repositories and Redis injected.
 
 **Migration:** 3 (waitlist_entries, holds.from_waitlist_entry_id, seat_releases, seats.release_id)
 
@@ -890,8 +977,8 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 **Files**
 - Create: `api/src/worker/fault-injection.ts`, `api/test/t3-worker-crash.int-spec.ts`, `api/test/expiry-crash.int-spec.ts`
 - Change:
-  - `process-one-release.ts` and `expire-one-hold.ts`: call `crashIfRequested(...)` right after the first write (`'after-first-offer-write'`, `'after-first-expiry-write'`). `expireOneHold` therefore changes from `(pool)` to `(pool, redis, workerName)`, and `expiry.loop.ts` passes the new arguments.
-  - `t2-confirm-vs-expiry.int-spec.ts`: calls `expireOneHold(pool, redis, 't2-test')` with the test's Redis client, so T2 keeps compiling and passing in this same part. T2 never arms a crash flag, so its calls never crash.
+  - `process-one-release.ts` and `expire-one-hold.ts`: call `crashIfRequested(...)` right after the first write (`'after-first-offer-write'`, `'after-first-expiry-write'`). `expireOneHold` therefore changes from `(pool, holdsRepository)` to `(pool, holdsRepository, redis, workerName)`, and `expiry.loop.ts` passes the new arguments.
+  - `t2-confirm-vs-expiry.int-spec.ts`: calls `expireOneHold(pool, holdsRepository, redis, 't2-test')` with the test's Redis client, so T2 keeps compiling and passing in this same part. T2 never arms a crash flag, so its calls never crash.
   - `worker.ts`: on boot, `SET worker:<WORKER_NAME>:booted-at <ISO time>`
   - `config.ts`: `FAULT_INJECTION`
   - `docker-compose.yml`: `FAULT_INJECTION: "on"` on both workers, with a comment
@@ -917,11 +1004,12 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 **Goal:** R9 for creating and confirming holds.
 
 **Files**
-- Create: `api/src/holds/idempotency.ts`, `api/test/t5-idempotency.int-spec.ts`
+- Create: `api/src/holds/idempotency.ts` (`hashRequest()`), `api/test/t5-idempotency.int-spec.ts`
 - Change:
-  - `holds.service.ts`: `createHold` and `confirmHold` get the claim, savepoint and save steps, and now return `{ status, body, replayed }` instead of throwing business errors. Both outputs use the same `errorBody()` as the filter, so a stored error looks exactly like a thrown one.
-  - `holds.controller.ts`: read and check `Idempotency-Key` (1–200 characters, else 400), build the request hash, write the status and body, set `Idempotent-Replayed`.
-  - `expiry.loop.ts`: once a minute, `DELETE FROM idempotency_keys WHERE created_at < now() - interval '24 hours'`. Housekeeping only; correctness doesn't depend on it.
+  - `holds.repository.ts`: `claimIdempotencyKey`, `findIdempotencyKey`, `saveIdempotencyResponse`, `deleteOldIdempotencyKeys`
+  - `holds.service.ts`: `createHold` and `confirmHold` get the claim, savepoint and save steps (`SAVEPOINT` and `ROLLBACK TO SAVEPOINT` stay in the service), and now return `{ status, body, replayed }` instead of throwing business errors. Success bodies come from `holds.responses.ts` and errors from `errorBody()`, the same functions the controller and the filter used, so a stored response looks exactly like a live one.
+  - `holds.controller.ts`: read and check `Idempotency-Key` (1–200 characters, else 400), build the request hash with `hashRequest()`, write the status and body the service returns (it no longer calls `holds.responses.ts` itself), set `Idempotent-Replayed`.
+  - `expiry.loop.ts`: once a minute, `holdsRepository.deleteOldIdempotencyKeys(this.pool)` (`DELETE FROM idempotency_keys WHERE created_at < now() - interval '24 hours'`). Housekeeping only; correctness doesn't depend on it.
 
 **Details:** the idempotency flow above. Without a key, the same code runs without the claim and save statements, so there is one path for both cases.
 
@@ -1109,6 +1197,7 @@ These were open questions; you confirmed all three defaults.
 - **A missing X-User-Id gets 400 INVALID_REQUEST**, not 401: TASK has no login, and INVALID_REQUEST is already in its list.
 - **The load script's start window is 10 s**, not the full 60 s: more contention and a shorter run. It stays configurable up to 60 s.
 - **Released seats are held back for the waitlist**, **every fitting entry gets an offer**, and **T3 uses a real process crash** (your answers during planning).
+- **Controller / service / repository layers, like Laravel** (your decision before Part 2). This replaces the earlier rule "no repository layer: the SQL sits in the service method". See "Layers".
 
 ## End-to-end verification (after Part 11)
 
