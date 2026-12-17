@@ -168,4 +168,30 @@ export class HoldsRepository {
       holdId,
     ]);
   }
+
+  // Expiry worker: finds one active hold that has reached its expiry time (database
+  // clock at this moment) and locks its row. SKIP LOCKED: a hold whose row is locked
+  // right now (a confirm in progress, or the other worker expiring it) is skipped,
+  // not waited for. Returns null when no hold is due.
+  async lockOneDueHold(db: Queryable): Promise<{ id: string } | null> {
+    const result = await db.query<{ id: string }>(
+      `SELECT id FROM holds
+       WHERE status = 'active' AND expires_at <= clock_timestamp()
+       ORDER BY expires_at
+       LIMIT 1
+       FOR UPDATE SKIP LOCKED`,
+    );
+    return result.rows[0] ?? null;
+  }
+
+  // Marks the hold expired, but only if it is still active (a second guard: the row
+  // is already locked by lockOneDueHold). Returns false when nothing matched.
+  async markHoldExpired(db: Queryable, holdId: string): Promise<boolean> {
+    const result = await db.query(
+      `UPDATE holds SET status = 'expired', ended_at = now()
+       WHERE id = $1 AND status = 'active'`,
+      [holdId],
+    );
+    return (result.rowCount ?? 0) === 1;
+  }
 }

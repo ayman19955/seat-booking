@@ -1,5 +1,5 @@
 // Reads the environment once, when this file is first imported.
-// Every process (API, seed, later the workers) uses this one object instead of reading process.env itself.
+// Every process (API, workers, seed) uses this one object instead of reading process.env itself.
 //
 // The URL defaults point at the ports docker compose publishes on the host (5433, 6380),
 // so `npm run start:dev` on your machine talks to the databases running in Docker.
@@ -22,6 +22,8 @@ function readPositiveInt(name: string, fallback: number): number {
 export const config = {
   port: readPositiveInt('PORT', 3000),
   instanceName: process.env.INSTANCE_NAME ?? 'local',
+  // Which worker process this is (worker-1 or worker-2), for its logs.
+  workerName: process.env.WORKER_NAME ?? 'local-worker',
   databaseUrl:
     process.env.DATABASE_URL ??
     'postgres://booking:booking@localhost:5433/booking',

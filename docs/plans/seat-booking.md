@@ -869,13 +869,13 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 ---
 
 ### Part 4: Expiry workers + T2
-**Status:** not started
+**Status:** done
 
 **Goal:** two worker processes expire holds at their expiry time and release the seats, each hold exactly once. T2 proves R5.
 
 **Files**
 - Create: `api/src/worker.ts`, `api/src/worker/{worker.module,expiry.loop,expire-one-hold}.ts`, `api/test/expiry.int-spec.ts`, `api/test/t2-confirm-vs-expiry.int-spec.ts`
-- Change: `holds/holds.repository.ts` (`lockOneDueHold`, `markHoldExpired`), `docker-compose.yml` (worker-1, worker-2, `restart: unless-stopped`), `api/package.json` (`start:worker`), `config.ts` (`WORKER_NAME`)
+- Change: `holds/holds.repository.ts` (`lockOneDueHold`, `markHoldExpired`), `docker-compose.yml` (worker-1, worker-2, `restart: unless-stopped`; `tools` also depends on both workers, because the expiry tests need them), `api/package.json` (`start:worker`), `config.ts` (`WORKER_NAME`), `api/AGENTS.md` (Layout: `src/worker.ts` and `src/worker/`)
 
 **Details**
 - `worker.ts`: `NestFactory.createApplicationContext(WorkerModule)` (no HTTP server), then `app.enableShutdownHooks()`.
@@ -889,7 +889,7 @@ One user sends 15 hold requests at once, each for a different seat. Expect exact
 **Migration:** none
 
 **Tests**
-- `expiry.int-spec.ts`: a hold whose `expires_at` is moved into the past becomes `expired` and its seats become `free` within 3 s, done by the real workers. Done twice in parallel, each hold is expired once (`ended_at` set once, status `expired`).
+- `expiry.int-spec.ts`: two holds whose `expires_at` is moved into the past at the same moment become `expired` and their seats become `free` within 3 s, done by the real workers. Each has `ended_at` set, not before `expires_at`, and unchanged 1.5 s later (a second expiry would overwrite it; the real once-only count comes with `seat_releases` in Part 6). A third hold that isn't due stays `active`.
 - `t2-confirm-vs-expiry.int-spec.ts`: as described in the T2 section.
 
 **Done when**
@@ -1219,3 +1219,7 @@ Add one line per mistake as we go: part, what the AI got wrong, how we noticed, 
 | 1 | The plan didn't restart nginx when the API containers are recreated. I predicted nginx would keep their old IPs; in practice the IPs stayed the same. The real problem was different: nginx sent requests to the APIs while they were still starting, `max_fails=1` marked both down, and every request got 502 "no live upstreams" for 10 s. | Recreating api-1/api-2 by hand with `docker compose up -d --force-recreate api-1 api-2`. | `restart: true` on nginx's `depends_on`. With the normal `docker compose up -d --build`, compose now stops nginx, recreates the APIs, waits until healthy, then starts nginx: 200 right away. (It doesn't trigger when you name only `api-1 api-2` in the command.) |
 | 2 | The plan checked "500 seats, all free" on the demo event. Part 3's manual check books seats in that event, so from then on the test would fail on every run. `createTestEvent()`, which the testing rules say every test file uses, was only planned for Part 3. | Reading Part 3's Done when while planning Part 2, before it failed. | `test/support/test-event.ts` moved from Part 3 to Part 2. The seat checks run on a fresh `test-<uuid>` event; the exact event body is still checked on the demo event, which never changes. |
 | 3 | Part 3's file list only changed `events.repository.ts` for the real seat status. But `mine` needs the viewer's user id, and Part 2's `EventsController.listSeats` and `EventsService.listSeats` never passed it to the repository. | Reading Part 2's events code while planning Part 3, before writing any code. | `events.controller.ts` reads `X-User-Id` and `events.service.ts` passes it to `listSeatsWithStatus(db, eventId, userId)`. Both added to Part 3's file list. |
+| 4 | The expiry test was to show "each hold is expired once (`ended_at` set once)". In Part 4 nothing records an expiry, and a second one would just overwrite `ended_at`, so "set once" can't be seen. | Reading the test while planning Part 4, before writing it. | The test checks that `ended_at` is set, not before `expires_at`, and unchanged 1.5 s (three worker rounds) later. The real once-only count comes with `seat_releases` (Part 6) and the crash test (Part 7). |
+| 4 | Part 4's file list left out `api/AGENTS.md`, though Parts 2 and 3 added each new folder to its Layout. | Planning Part 4. | Added the worker lines to AGENTS.md and to the file list. |
+| 4 | While planning Part 4, the AI said T2 needs `import 'reflect-metadata'` to load `HoldsRepository` outside Nest, because "only `@nestjs/core` loads it". Wrong: `@nestjs/common/index.js` loads it too. The AI's search used a file filter that skipped that file. | A one-line Node check during the Part 4 checks: `Reflect.defineMetadata` exists right after `require('@nestjs/common')`, and T2 passes without the import. | Import removed; T2 is as the plan wrote it. |
+| 4 | Done when #3 predicted a roughly even T2 split ("confirm won 22, expiry won 28"). Real runs: confirm 41–45, expiry 5–9. The confirm reaches the database within a few ms, so most of the 0–20 ms window falls on its side. | Running T2 five times (host and `tools`). | Window kept at 0–20 ms (decided after Part 4): both outcomes happen in every run. |

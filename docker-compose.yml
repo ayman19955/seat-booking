@@ -85,6 +85,43 @@ services:
       timeout: 5s
       retries: 30
 
+  # Two worker processes (R10). Each expires due holds; SKIP LOCKED keeps them from taking
+  # the same one. restart: unless-stopped brings a crashed worker back.
+  # Redis isn't used by the workers yet (from Part 6); they wait for it like the APIs do.
+  worker-1:
+    build:
+      context: ./api
+      target: runtime
+    command: ["node", "dist/worker.js"]
+    restart: unless-stopped
+    environment:
+      WORKER_NAME: worker-1
+      DATABASE_URL: postgres://booking:booking@postgres:5432/booking
+      DB_POOL_SIZE: "5"
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  worker-2:
+    build:
+      context: ./api
+      target: runtime
+    command: ["node", "dist/worker.js"]
+    restart: unless-stopped
+    environment:
+      WORKER_NAME: worker-2
+      DATABASE_URL: postgres://booking:booking@postgres:5432/booking
+      DB_POOL_SIZE: "5"
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
   # The only way in from outside: http://localhost:8080, spread over api-1 and api-2.
   nginx:
     image: nginx:1.27-alpine
@@ -117,6 +154,11 @@ services:
       REDIS_URL: redis://redis:6379
     depends_on:
       nginx:
+        condition: service_started
+      # The expiry tests need the workers, so `run tools` starts them too if they aren't up.
+      worker-1:
+        condition: service_started
+      worker-2:
         condition: service_started
 
 volumes:

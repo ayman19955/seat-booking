@@ -1,8 +1,9 @@
 import type { PoolClient } from 'pg';
 import { HoldsRepository } from './holds.repository';
 
-// THE one place where a hold's seats are released. Cancel (and, from Part 4, expiry)
-// call it right after changing the hold's status, so both happen in one transaction.
+// THE one place where a hold's seats are released. Cancel (HoldsService.cancelHold) and
+// expiry (worker/expire-one-hold.ts) call it right after changing the hold's status,
+// so both happen in one transaction.
 //
 // It runs inside the caller's transaction, with the caller's client: it never runs
 // BEGIN or COMMIT itself.

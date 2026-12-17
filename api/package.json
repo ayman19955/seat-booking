@@ -13,6 +13,7 @@
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main",
+    "start:worker": "node dist/worker.js",
     "lint": "oxlint --type-aware src/ test/",
     "migrate": "node-pg-migrate up --migrations-dir migrations",
     "migrate:create": "node-pg-migrate create --migrations-dir migrations --migration-file-language sql",
